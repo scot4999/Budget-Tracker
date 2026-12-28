@@ -523,8 +523,9 @@ function useSaveStatus() {
 
 // ── Confirm-delete helper ─────────────────────────────────────────────────────
 function useConfirm() {
-  const [state, setState] = useState(null); // { message, onConfirm }
-  const ask = (message, onConfirm) => setState({ message, onConfirm });
+  const [state, setState] = useState(null); // { message, onConfirm, label, danger }
+  // opts.label changes the confirm button text; opts.danger:false makes it blue instead of red.
+  const ask = (message, onConfirm, opts = {}) => setState({ message, onConfirm, label: opts.label || 'Delete', danger: opts.danger !== false });
   const confirm = () => { state?.onConfirm(); setState(null); }
   const cancel  = () => setState(null);
   const Dialog  = state ? (
@@ -534,7 +535,7 @@ function useConfirm() {
         <div style={{ marginBottom:18, fontSize:15, color:'#e2e8f0', lineHeight:1.6 }}>{state.message}</div>
         <div style={{ display:'flex', gap:10, justifyContent:'flex-end' }}>
           <button onClick={cancel} className="confirm-btn" style={{ padding:'7px 16px', borderRadius:8, border:'none', background:'#334155', color:'#94a3b8', cursor:'pointer', fontSize:13 }}>Cancel</button>
-          <button onClick={confirm} className="confirm-btn" style={{ padding:'7px 16px', borderRadius:8, border:'none', background:'#dc2626', color:'#fff', cursor:'pointer', fontWeight:600, fontSize:13 }}>Delete</button>
+          <button onClick={confirm} className="confirm-btn" style={{ padding:'7px 16px', borderRadius:8, border:'none', background:state.danger?'#dc2626':'#3b82f6', color:'#fff', cursor:'pointer', fontWeight:600, fontSize:13 }}>{state.label}</button>
         </div>
       </div>
     </div>
@@ -716,6 +717,34 @@ function billDueInMonth(bill, ym) {
 // Monthly-equivalent cost, for "per month" planning totals
 function billMonthlyAmt(bill) { return bill.amount / billInterval(bill); }
 
+// A bill's amount in one month. Estimated bills use that month's estimate. Fixed bills use the amount saved when they
+// were marked paid (month.billAmts), so changing a bill's amount later doesn't rewrite months already paid.
+function billAmtInMonth(bill, mo) {
+  if (bill.type === 'estimated') return ((mo && mo.estimatedBillAmounts) || {})[bill.id] ?? bill.amount;
+  return ((mo && mo.billAmts) || {})[bill.id] ?? bill.amount;
+}
+// Save (or clear) a fixed bill's amount on the month when it is marked paid (or unpaid).
+function lockBillAmt(mo, bill, paidNow) {
+  if (bill.type === 'estimated') return mo;
+  const billAmts = { ...(mo.billAmts || {}) };
+  if (paidNow) billAmts[bill.id] = bill.amount; else delete billAmts[bill.id];
+  return { ...mo, billAmts };
+}
+// One-time backfill: lock today's amount into every past month where a fixed bill is already marked paid.
+// Returns the same object when nothing needs doing.
+function backfillBillAmts(months, bills) {
+  let changed = false;
+  const next = { ...months };
+  Object.entries(months || {}).forEach(([ym, mo]) => {
+    const paid = (mo && mo.paid) || {};
+    const have = (mo && mo.billAmts) || {};
+    const add = {};
+    (bills || []).forEach(b => { if (b.type !== 'estimated' && paid[b.id] && have[b.id] === undefined) add[b.id] = b.amount; });
+    if (Object.keys(add).length) { changed = true; next[ym] = { ...mo, billAmts: { ...have, ...add } }; }
+  });
+  return changed ? next : months;
+}
+
 function nextBillDue(b) {
   const dueDay = +b.dueDay;
   if (!dueDay) return '—';
@@ -785,55 +814,134 @@ function makeMonth(numPeriods) {
 }
 
 // ── Summary dashboard metric helpers ────────────────────────────────────────────
-function computeMonthMetrics(ym, monthsObj, allBills) {
-  const bills = allBills.filter(b => billDueInMonth(b, ym));
-  const raw = monthsObj[ym];
-  if (!raw) return { totalIncome:0, totalBillsPlanned:0, totalBillsPaid:0, totalCatBudget:0, totalCatSpent:0, totalTithe:0 };
+// Everything here mirrors Month Budget so the two tabs agree:
+//   income   = each pay period's earned amount (per-source amounts if edited, else the income sources). Rollover is
+//              money carried over from an earlier period, so it is NOT counted as income again.
+//   giving   = tithing items ticked paid. Bills = bills ticked paid, at the amount locked in when paid.
+//   everyday = Month Budget transactions (credits/refunds net against them).
+//   saved    = sinking-fund deposits made from the budget that month.
+function summaryNumPeriods(ym, sched) {
+  const three = (sched && sched.threePaycheckMonths) || [6, 12];
+  return three.includes(parseInt(ym.slice(5), 10)) ? 3 : 2;
+}
+function monthSummary(ym, months, bills, income, funds, sched) {
+  const out = { ym, label: monthLabel(ym).slice(0,3), has: false, income: 0, rollover: 0,
+    bills: 0, billsPlanned: 0, giving: 0, givingPlanned: 0, everyday: 0, catBudget: 0, saved: 0,
+    spending: 0, fixed: 0, budgeted: 0, net: 0, leftover: 0, savingsRate: null,
+    catSpent: {}, catBudgetBy: {}, billRows: [], txns: [], fundBy: {} };
+  const raw = (months || {})[ym];
+  if (!raw) return out;
+  out.has = true;
   const mo = migrateMonth(raw);
-  const estAmts = mo.estimatedBillAmounts || {};
-  const effAmt = b => b.type === 'estimated' ? (estAmts[b.id] ?? b.amount) : b.amount;
   const paid = mo.paid || {};
-  let totalIncome = 0, totalTithe = 0;
-  (mo.periodIncomes||[]).forEach(pi => { const earned = pi.earned||0; totalIncome += earned + (pi.rollover||0); totalTithe += earned*0.1; });
-  const totalBillsPlanned = bills.reduce((s,b)=>s+effAmt(b),0);
-  const totalBillsPaid    = bills.filter(b=>paid[b.id]).reduce((s,b)=>s+effAmt(b),0);
-  const totalCatBudget    = Object.values(mo.periodBudgets||{}).reduce((s,pb)=>s+Object.values(pb).reduce((a,v)=>a+v,0),0);
-  const totalCatSpent     = (mo.txns||[]).reduce((s,t)=>s+t.amount,0);
-  return { totalIncome, totalBillsPlanned, totalBillsPaid, totalCatBudget, totalCatSpent, totalTithe };
-}
-
-function buildAnnualData(year, monthsObj, bills) {
-  const rows = [];
-  for (let m=1; m<=12; m++) {
-    const ym = `${year}-${String(m).padStart(2,'0')}`;
-    const met = computeMonthMetrics(ym, monthsObj, bills);
-    const expenseActual  = met.totalBillsPaid   + met.totalCatSpent + met.totalTithe;
-    const expensePlanned = met.totalBillsPlanned + met.totalCatBudget + met.totalTithe;
-    rows.push({ ym, label: monthLabel(ym).slice(0,3), income: met.totalIncome, expenseActual, expensePlanned });
+  const n = Math.max(summaryNumPeriods(ym, sched), 1);
+  for (let i = 0; i < n; i++) {
+    const pi = (mo.periodIncomes || [])[i] || {};
+    (income || []).forEach(s => {
+      const amt = pi.sources ? (pi.sources[s.id] ?? s.amount) : s.amount;
+      out.income += amt;
+      out.givingPlanned += amt * 0.1;
+      if (paid[`tithe:${i}:${s.id}`]) out.giving += amt * 0.1;
+    });
+    out.rollover += pi.rollover || 0;
   }
-  return rows;
+  (bills || []).filter(b => billDueInMonth(b, ym)).forEach(b => {
+    const amt = billAmtInMonth(b, mo);
+    out.billsPlanned += amt;
+    if (paid[b.id]) out.bills += amt;
+    out.billRows.push({ id: b.id, name: b.name, dueDay: b.dueDay || null, planned: amt, actual: paid[b.id] ? amt : 0, isPaid: !!paid[b.id] });
+  });
+  (mo.txns || []).forEach(t => {
+    const amt = +t.amount || 0;
+    out.everyday += amt;
+    out.catSpent[t.cat] = (out.catSpent[t.cat] || 0) + amt;
+    out.txns.push({ ...t, ym });
+  });
+  Object.values(mo.periodBudgets || {}).forEach(pb => Object.entries(pb).forEach(([c, v]) => {
+    out.catBudget += +v || 0;
+    out.catBudgetBy[c] = (out.catBudgetBy[c] || 0) + (+v || 0);
+  }));
+  const pre = `budget:${ym}:`;
+  (funds || []).forEach(f => (f.txns || []).forEach(t => {
+    if (String(t.source || '').startsWith(pre)) { out.saved += +t.amount || 0; out.fundBy[f.name] = (out.fundBy[f.name] || 0) + (+t.amount || 0); }
+  }));
+  out.fixed = out.bills + out.giving;
+  out.spending = out.fixed + out.everyday;
+  out.budgeted = out.billsPlanned + out.givingPlanned + out.catBudget;
+  out.net = out.income - out.spending;
+  out.leftover = out.net - out.saved;
+  out.savingsRate = out.income > 0 ? out.net / out.income * 100 : null;
+  return out;
 }
 
-function billsBreakdownForMonth(ym, monthsObj, allBills) {
-  const bills = allBills.filter(b => billDueInMonth(b, ym));
-  const raw = monthsObj[ym];
-  const mo = raw ? migrateMonth(raw) : { estimatedBillAmounts:{}, paid:{} };
-  const estAmts = mo.estimatedBillAmounts || {};
-  const paid = mo.paid || {};
-  const effAmt = b => b.type === 'estimated' ? (estAmts[b.id] ?? b.amount) : b.amount;
-  return bills.map(b => ({ id:b.id, name:b.name, planned:effAmt(b), actual: paid[b.id] ? effAmt(b) : 0, isPaid: !!paid[b.id] }));
+// Add up month summaries for a range.
+function sumSummaries(rows) {
+  const t = { income:0, rollover:0, bills:0, billsPlanned:0, giving:0, givingPlanned:0, everyday:0, catBudget:0, saved:0, spending:0, fixed:0, budgeted:0, net:0, leftover:0, catSpent:{}, catBudgetBy:{}, fundBy:{}, txns:[], months: 0 };
+  rows.filter(r => r.has).forEach(r => {
+    t.months++;
+    ['income','rollover','bills','billsPlanned','giving','givingPlanned','everyday','catBudget','saved','spending','fixed','budgeted','net','leftover'].forEach(k => { t[k] += r[k]; });
+    ['catSpent','catBudgetBy','fundBy'].forEach(k => Object.entries(r[k]).forEach(([c, v]) => { t[k][c] = (t[k][c] || 0) + v; }));
+    t.txns.push(...r.txns);
+  });
+  t.savingsRate = t.income > 0 ? t.net / t.income * 100 : null;
+  return t;
 }
 
-function categoryTotalsForMonth(ym, monthsObj) {
-  const raw = monthsObj[ym];
-  const budgetByCat = {}, spentByCat = {};
-  if (raw) {
-    const mo = migrateMonth(raw);
-    Object.values(mo.periodBudgets||{}).forEach(pb => { Object.entries(pb).forEach(([c,v]) => { budgetByCat[c]=(budgetByCat[c]||0)+v; }); });
-    (mo.txns||[]).forEach(t => { spentByCat[t.cat]=(spentByCat[t.cat]||0)+t.amount; });
-  }
-  const allCats = new Set([...Object.keys(budgetByCat), ...Object.keys(spentByCat)]);
-  return [...allCats].filter(c => (budgetByCat[c]||0)>0 || (spentByCat[c]||0)>0).map(c => ({ cat:c, budget:budgetByCat[c]||0, spent:spentByCat[c]||0 }));
+// Summary period: one month, a trailing window, year to date, or a calendar year. Months after today are never included.
+const SUM_MODES = [['month','Month'],['3M','3M'],['6M','6M'],['YTD','YTD'],['12M','12M'],['year','Year']];
+function summaryMonths(mode, ym, year, nowYm) {
+  const back = k => { const a = []; for (let i = k - 1; i >= 0; i--) a.push(adjMonth(nowYm, -i)); return a; };
+  let yms;
+  if (mode === 'month') yms = [ym];
+  else if (mode === '3M') yms = back(3);
+  else if (mode === '6M') yms = back(6);
+  else if (mode === '12M') yms = back(12);
+  else if (mode === 'YTD') { yms = []; for (let m = nowYm.slice(0,4) + '-01'; m <= nowYm; m = adjMonth(m, 1)) yms.push(m); }
+  else { yms = []; for (let i = 1; i <= 12; i++) yms.push(`${year}-${String(i).padStart(2,'0')}`); }
+  return yms.filter(m => m <= nowYm);
+}
+
+// Cumulative spending by day of month: bills on their due day, transactions on their date (dates outside the month
+// are pinned to its first/last day, since pay periods can cross months). Returns an array indexed by day-1.
+function dailyCumulative(sum, ym) {
+  const [y, m] = ym.split('-').map(Number);
+  const days = new Date(y, m, 0).getDate();
+  const perDay = Array(days).fill(0);
+  const dayOf = date => { if (!date) return 1; if (date.slice(0,7) < ym) return 1; if (date.slice(0,7) > ym) return days; return Math.min(days, Math.max(1, +date.slice(8,10) || 1)); };
+  sum.billRows.filter(b => b.isPaid).forEach(b => { perDay[Math.min(days, b.dueDay || 1) - 1] += b.actual; });
+  sum.txns.forEach(t => { perDay[dayOf(t.date) - 1] += +t.amount || 0; });
+  let run = 0;
+  return perDay.map(v => (run += v));
+}
+
+// Group transaction descriptions by merchant: drop card/processor noise, store numbers and dates, keep the first words.
+const MERCHANT_NOISE = /\b(pos|debit|credit|card|purchase|checkcard|recurring|ach|web|online|visa|mastercard|mc|sq|tst|py|dda|withdrawal|pmt|payment|autopay|bill|xx+)\b/g;
+function merchantKey(desc) {
+  let s = String(desc || '').toLowerCase();
+  s = s.replace(/\d{1,2}\/\d{1,2}(\/\d{2,4})?/g, ' ').replace(/[#*]\s*[\w-]*\d[\w-]*/g, ' ').replace(MERCHANT_NOISE, ' ');
+  s = s.replace(/[^a-z&' ]/g, ' ').replace(/\b[a-z]\b/g, ' ').replace(/\s+/g, ' ').trim();
+  return s.split(' ').slice(0, 3).join(' ') || 'other';
+}
+function topMerchants(txns, limit = 10) {
+  const g = {};
+  txns.forEach(t => {
+    const amt = +t.amount || 0;
+    if (amt <= 0) return;
+    const k = merchantKey(t.desc);
+    if (!g[k]) g[k] = { key: k, name: k.replace(/\b\w/g, c => c.toUpperCase()), total: 0, count: 0, cats: {} };
+    g[k].total += amt; g[k].count++; g[k].cats[t.cat] = (g[k].cats[t.cat] || 0) + amt;
+  });
+  return Object.values(g).sort((a, b) => b.total - a.total).slice(0, limit)
+    .map(x => ({ ...x, avg: x.total / x.count, cat: Object.entries(x.cats).sort((a, b) => b[1] - a[1])[0][0] }));
+}
+
+function csvCell(v) { const s = v === null || v === undefined ? '' : String(v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }
+function downloadCsv(filename, rows) {
+  const blob = new Blob([rows.map(r => r.map(csvCell).join(',')).join('\r\n')], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
 // ── Shared styles ─────────────────────────────────────────────────────────────
@@ -1000,6 +1108,13 @@ function BudgetApp({ user }) {
     const ym = curYM();
     if (autoSnapshotAccounts(accounts, ym) !== accounts) setAccounts(prev => autoSnapshotAccounts(prev, ym));
   }, [accounts, accountsReady]);
+  // Lock in amounts for bills already marked paid before amounts were saved per month (runs once per app open).
+  const billAmtsBackfilled = useRef(false);
+  useEffect(() => {
+    if (billAmtsBackfilled.current || !monthsReady || !billsReady) return;
+    billAmtsBackfilled.current = true;
+    if (backfillBillAmts(months, bills) !== months) setMonths(prev => backfillBillAmts(prev, bills));
+  }, [monthsReady, billsReady]);
   useEffect(() => {
     if (!debtsReady) return;
     const ym = curYM();
@@ -1055,16 +1170,17 @@ function BudgetApp({ user }) {
     updMo(m => {
       const wasPaid = !!(m.paid||{})[billId];
       const nowPaid = !wasPaid;
-      const effAmt = bill.type === 'estimated' ? ((m.estimatedBillAmounts||{})[billId] ?? bill.amount) : bill.amount;
+      // Paying uses the bill's current amount; un-paying uses the amount that was locked in when it was paid.
+      const effAmt = nowPaid && bill.type !== 'estimated' ? bill.amount : billAmtInMonth(bill, m);
       if (bill.linkedDebtId) {
         setDebts(prev => prev.map(d => {
           if (d.id !== bill.linkedDebtId) return d;
           if (nowPaid) return { ...d, balance: Math.max(0, d.balance-effAmt), payments: { ...d.payments, [`${ym}_${billId}`]: { ym, actual:effAmt, source:'bill', billId } } };
-          const { [`${ym}_${billId}`]: _, ...rest } = d.payments;
-          return { ...d, balance: d.balance+effAmt, payments: rest };
+          const { [`${ym}_${billId}`]: prevPmt, ...rest } = d.payments || {};
+          return { ...d, balance: d.balance + (prevPmt ? (+prevPmt.actual || 0) : effAmt), payments: rest };
         }));
       }
-      return { ...m, paid: { ...(m.paid||{}), [billId]: nowPaid } };
+      return lockBillAmt({ ...m, paid: { ...(m.paid||{}), [billId]: nowPaid } }, bill, nowPaid);
     });
   }, [bills, updMo, setDebts, ym]);
 
@@ -1157,14 +1273,14 @@ function BudgetApp({ user }) {
         {tab==='overview'      && <Overview bills={bills} setBills={setBills} income={income} setIncome={setIncome} debts={debts} sched={sched} setSched={setSched} funds={funds} months={months} cats={cats} setCats={setCats} overviewLayout={overviewLayout} setOverviewLayout={setOverviewLayout} />}
         {tab==='month budget'  && <MonthBudget mo={mo} updMo={updMo} bills={bills} income={income} ym={ym} toggleBillPaid={toggleBillPaid} periods={periods} effectiveIncomes={effectiveIncomes} numPeriods={numPeriods} funds={funds} setFunds={setFunds} cats={cats} months={months} />}
         {tab==='sinking funds' && <SinkingFunds funds={funds} setFunds={setFunds} />}
-        {tab==='debts'         && <Debts debts={debts} setDebts={setDebts} ym={ym} income={income} />}
+        {tab==='debts'         && <Debts debts={debts} setDebts={setDebts} ym={ym} income={income} bills={bills} setBills={setBills} />}
         {tab==='accounts'      && (
           <>
             <BankSyncPanel sf={sf} setSf={setSf} review={sfReview} setReview={setSfReview} months={months} sched={sched} bills={bills} funds={funds} income={income} cats={cats} accounts={accounts} setAccounts={setAccounts} importBankTxns={importBankTxns} bank={bank} />
             <Accounts accounts={accounts} setAccounts={setAccounts} debts={debts} bills={bills} linkedIds={Object.values(sf.links || {})} />
           </>
         )}
-        {tab==='summary'       && <SummaryDashboard months={months} bills={bills} />}
+        {tab==='summary'       && <SummaryDashboard months={months} bills={bills} income={income} funds={funds} sched={sched} />}
         {tab==='calendar'      && <CalendarTab income={income} bills={bills} sched={sched} />}
       </div>
     </div>
@@ -1297,6 +1413,28 @@ function Overview({ bills, setBills, income, setIncome, debts, sched, setSched, 
     setNewInc({name:'',amount:'',frequency:'biweekly',day1:1,day2:15});
     setShowAddIncome(false);
   };
+  // Ending a bill (rather than deleting it) keeps it in past Month Budgets and the Summary tab, which look bills up by id.
+  const [showEndedBills, setShowEndedBills] = useState(false);
+  const nowYmB = curYM();
+  const liveBills  = bills.filter(b => billStatus(b, nowYmB) !== 'ended' || editBillId === b.id);
+  const endedBills = bills.filter(b => billStatus(b, nowYmB) === 'ended' && editBillId !== b.id);
+  const endBill = b => {
+    if (billStatus(b, nowYmB) === 'upcoming') {
+      confirmDelete(`Remove "${b.name}"? It hasn't started yet, so there's no history to keep.`, () => setBills(p=>p.filter(x=>x.id!==b.id)));
+      return;
+    }
+    const paidNow = !!(((months||{})[nowYmB]||{}).paid||{})[b.id];
+    const dueNow = billDueInMonth(b, nowYmB);
+    let endYm = dueNow && !paidNow ? adjMonth(nowYmB, -1) : nowYmB;
+    if (b.startMonth && endYm < b.startMonth) endYm = nowYmB;
+    const note = endYm < nowYmB ? ` It won't show as due in ${monthLabel(nowYmB)}.` : '';
+    confirmDelete(`End "${b.name}" after ${monthLabel(endYm)}?${note} Past months keep it, so your Month Budget history and Summary stay accurate. You can restore it later.`,
+      () => setBills(p=>p.map(x=>x.id!==b.id?x:{ ...x, endMonth:endYm })), { label:'End bill', danger:false });
+  };
+  const restoreBill = id => setBills(p=>p.map(x=>x.id!==id?x:{ ...x, endMonth:null }));
+  const deleteBillForever = b => confirmDelete(`Delete "${b.name}" permanently? It will disappear from every past Month Budget and from the Summary tab, so those totals will change.`,
+    () => setBills(p=>p.filter(x=>x.id!==b.id)));
+
   const startEdit = b => { setEditBillId(b.id); setBillErrors({}); setEditBill({...b,dueDay:b.dueDay||'',linkedDebtId:b.linkedDebtId||'',type:b.type||'recurring',interval:String(billInterval(b)),startMonth:b.startMonth||'',endMonth:b.endMonth||''}); };
   const saveEdit  = () => {
     if (+editBill.interval > 1 && !editBill.startMonth) { setBillErrors({ editRange:'Set a start month to anchor the repeat cycle' }); return; }
@@ -1480,7 +1618,7 @@ function Overview({ bills, setBills, income, setIncome, debts, sched, setSched, 
               <label style={S.lbl}>Links to Debt</label>
               <select style={S.input} value={newBill.linkedDebtId} onChange={e=>setNewBill(f=>({...f,linkedDebtId:e.target.value}))}>
                 <option value="">None</option>
-                {debts.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}
+                {debts.filter(d=>!d.archived).map(d=><option key={d.id} value={d.id}>{d.name}</option>)}
               </select>
             </div>
             <div style={{ display:'flex', alignItems:'flex-end', gap:6 }}>
@@ -1490,10 +1628,10 @@ function Overview({ bills, setBills, income, setIncome, debts, sched, setSched, 
           </div>
         )}
         {bills.length === 0 && <EmptyState icon="fa-receipt" message="No recurring bills yet." action={<PrimaryBtn onClick={()=>setShowAddBill(true)}>+ Add Bill</PrimaryBtn>} />}
-        {bills.length > 0 && <table className="resp-table" style={{ width:'100%', borderCollapse:'collapse' }}>
+        {liveBills.length > 0 && <table className="resp-table" style={{ width:'100%', borderCollapse:'collapse' }}>
           <thead><tr>{['Name','Amount','Type','Repeats','Due Day','Next Due','Linked Debt','Active Months','Actions'].map(h=><th key={h} style={S.th}>{h}</th>)}</tr></thead>
           <tbody>
-            {[...bills].sort((a,b)=>(a.dueDay||99)-(b.dueDay||99)).map(b => {
+            {[...liveBills].sort((a,b)=>(a.dueDay||99)-(b.dueDay||99)).map(b => {
               const isEditing = editBillId===b.id;
               return (
                 <tr key={b.id} style={{ borderBottom:'1px solid #0f1117', background:isEditing?'#0f1117':'transparent', opacity:(!isEditing && billStatus(b,curYM())!=='active')?0.55:1 }}>
@@ -1517,7 +1655,7 @@ function Overview({ bills, setBills, income, setIncome, debts, sched, setSched, 
                       <td style={S.td}>
                         <select style={{ ...S.input, padding:'4px 8px', fontSize:12 }} value={editBill.linkedDebtId||''} onChange={e=>setEditBill(f=>({...f,linkedDebtId:e.target.value}))}>
                           <option value="">None</option>
-                          {debts.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}
+                          {debts.filter(d=>!d.archived || d.id===editBill.linkedDebtId).map(d=><option key={d.id} value={d.id}>{d.name}{d.archived?' (archived)':''}</option>)}
                         </select>
                       </td>
                       <td style={S.td}>
@@ -1564,7 +1702,9 @@ function Overview({ bills, setBills, income, setIncome, debts, sched, setSched, 
                       </td>
                       <td style={{ ...S.td, whiteSpace:'nowrap' }}>
                         <button onClick={()=>startEdit(b)} style={{ ...S.btn, padding:'3px 9px', fontSize:12, color:'#60a5fa', marginRight:4 }}>Edit</button>
-                        <DelBtn onDelete={()=>confirmDelete(`Remove bill "${b.name}"?`, ()=>setBills(p=>p.filter(x=>x.id!==b.id)))} title="Delete bill" />
+                        {billStatus(b, nowYmB)==='upcoming'
+                          ? <DelBtn onDelete={()=>endBill(b)} title="Remove bill (hasn't started)" />
+                          : <button onClick={()=>endBill(b)} title="End this bill (keeps its history)" style={{ ...S.btn, padding:'3px 9px', fontSize:12, color:'#94a3b8' }}><i className="fa-solid fa-circle-stop" style={{ marginRight:5, fontSize:11 }} />End</button>}
                       </td>
                     </>
                   )}
@@ -1573,6 +1713,25 @@ function Overview({ bills, setBills, income, setIncome, debts, sched, setSched, 
             })}
           </tbody>
         </table>}
+        {bills.length > 0 && liveBills.length === 0 && <div style={{ fontSize:12, color:'#475569', padding:'8px 0' }}>No active or upcoming bills.</div>}
+        {endedBills.length > 0 && (
+          <div style={{ marginTop:12, borderTop:'1px solid #0f1117', paddingTop:10 }}>
+            <button onClick={()=>setShowEndedBills(v=>!v)} style={{ ...S.btn, background:'transparent', padding:'4px 0', fontSize:12, color:'#64748b' }}>
+              <i className={`fa-solid fa-chevron-${showEndedBills?'down':'right'}`} style={{ fontSize:10, marginRight:6 }} />
+              Ended bills ({endedBills.length})
+            </button>
+            {showEndedBills && [...endedBills].sort((a,b)=>(b.endMonth||'').localeCompare(a.endMonth||'')).map(b => (
+              <div key={b.id} style={{ display:'flex', alignItems:'center', gap:10, padding:'6px 0', fontSize:13, color:'#64748b', flexWrap:'wrap' }}>
+                <span style={{ flex:'1 1 160px' }}>{b.name} <span style={{ fontSize:11 }}>· {fmt(b.amount)} {intervalLabel(b).toLowerCase()}</span></span>
+                <span style={{ fontSize:11 }}>{b.startMonth ? monthLabel(b.startMonth) : 'Always'} → {monthLabel(b.endMonth)}</span>
+                <button onClick={()=>startEdit(b)} style={{ ...S.btn, padding:'3px 9px', fontSize:12, color:'#60a5fa' }}>Edit</button>
+                <button onClick={()=>restoreBill(b.id)} title="Clear the end month so it repeats again" style={{ ...S.btn, padding:'3px 9px', fontSize:12, color:'#60a5fa' }}>Restore</button>
+                <DelBtn onDelete={()=>deleteBillForever(b)} title="Delete permanently (changes past months)" />
+              </div>
+            ))}
+            {showEndedBills && <div style={{ fontSize:11, color:'#475569', marginTop:4 }}>Ended bills still appear in the months they were active. Restore clears the end month; Edit lets you pick a different one.</div>}
+          </div>
+        )}
         {bills.length > 0 && <div style={{ marginTop:10, fontSize:12, color:'#475569', textAlign:'right' }}>
           Avg / month (active now; yearly &amp; quarterly bills spread evenly):<span style={{ color:'#f87171', fontWeight:600 }}>{fmt(totalMonthlyBills)}</span>
         </div>}
@@ -2113,7 +2272,7 @@ function MonthBudget({ mo, updMo, bills, income, ym, toggleBillPaid, periods, ef
 
   // Per-month estimated bill amount overrides
   const estAmts = mo.estimatedBillAmounts || {};
-  const effectiveBillAmt = b => b.type === 'estimated' ? (estAmts[b.id] ?? b.amount) : b.amount;
+  const effectiveBillAmt = b => billAmtInMonth(b, mo);
   const setEstAmt = (billId, v) => updMo(m => ({ ...m, estimatedBillAmounts: { ...(m.estimatedBillAmounts||{}), [billId]: parseFloat(v)||0 } }));
 
   // Per-month bill period overrides (drag-and-drop)
@@ -3162,11 +3321,34 @@ function amortizeTimeline(startBal, monthlyRate, payment, pmtMap, firstYm, maxRo
   return rows;
 }
 
-function Debts({ debts, setDebts, ym, income }) {
+function Debts({ debts: allDebts, setDebts, ym, income, bills = [], setBills }) {
   const [nd, setNd] = useState({ name:'', balance:'', monthlyPmt:'', apr:'' });
   const [errors, setErrors] = useState({});
+  const [showArchived, setShowArchived] = useState(false);
+  const { ask: confirmAsk, Dialog: ConfirmDialog } = useConfirm();
+  const debts    = allDebts.filter(d => !d.archived);
+  const archived = allDebts.filter(d => d.archived);
   const totalDebt = debts.reduce((s,d)=>s+d.balance,0);
   const totalPmt  = debts.reduce((s,d)=>s+d.monthlyPmt,0);
+
+  // Archiving hides a debt and drops it from totals from this month on, but keeps its balance history for net worth.
+  // Bills still charging toward it are ended after this month so they stop showing up as due.
+  const archiveDebt = d => {
+    const now = curYM();
+    const linked = bills.filter(b => b.linkedDebtId === d.id && (!b.endMonth || b.endMonth > now) && !(b.startMonth && b.startMonth > now));
+    const msg = (d.balance > 0 ? `Archive "${d.name}"? It still shows a ${fmt(d.balance)} balance, which will no longer count toward your debt totals.` : `Archive "${d.name}"? It's paid off, so it moves to the archived list.`)
+      + (linked.length ? ` Linked bill${linked.length>1?'s':''} ${linked.map(b=>`"${b.name}"`).join(', ')} will end after ${monthLabel(now)}.` : '')
+      + ' History is kept and you can restore it any time.';
+    confirmAsk(msg, () => {
+      setDebts(p => p.map(x => x.id !== d.id ? x : { ...x, archived:true, archivedYm:now }));
+      if (linked.length && setBills) setBills(p => p.map(b => linked.some(l => l.id === b.id) ? { ...b, endMonth: now } : b));
+    }, { label:'Archive', danger:false });
+  };
+  const restoreDebt = id => setDebts(p => p.map(x => { if (x.id !== id) return x; const { archived, archivedYm, ...rest } = x; return rest; }));
+  const deleteDebt = d => confirmAsk(
+    `Delete "${d.name}" permanently? Its payment and balance history will be removed from the net worth trend. Keep it archived to preserve history.`,
+    () => setDebts(p => p.filter(x => x.id !== d.id))
+  );
 
   // Debt-to-income ratio: total monthly debt payments / total monthly income.
   // Lender convention bands: <36% healthy, 36-43% caution, >43% high risk.
@@ -3227,17 +3409,39 @@ function Debts({ debts, setDebts, ym, income }) {
           <div style={{ display:'flex', alignItems:'flex-end' }}><PrimaryBtn onClick={add}>+ Add</PrimaryBtn></div>
         </div>
       </div>
-      {debts.length === 0 && <EmptyState icon="fa-credit-card" message="No debts tracked yet. Add one above." />}
+      {debts.length === 0 && <EmptyState icon="fa-credit-card" message={archived.length ? 'No active debts. Nice work.' : 'No debts tracked yet. Add one above.'} />}
       {debts.map(d=><DebtCard key={d.id} debt={d} ym={ym}
         onRecord={amt=>recordManual(d.id,amt)}
         onUndo={()=>undo(d.id)}
         onUpdate={fields=>update(d.id,fields)}
-        onRemove={()=>setDebts(p=>p.filter(x=>x.id!==d.id))} />)}
+        onArchive={()=>archiveDebt(d)} />)}
+      {archived.length > 0 && (
+        <div style={S.card}>
+          <button onClick={()=>setShowArchived(v=>!v)} style={{ ...S.btn, background:'transparent', padding:'2px 0', fontSize:12, color:'#64748b' }}>
+            <i className={`fa-solid fa-chevron-${showArchived?'down':'right'}`} style={{ fontSize:10, marginRight:6 }} />
+            Archived debts ({archived.length})
+          </button>
+          {showArchived && archived.map(d => {
+            const paid = Object.values(d.payments||{}).reduce((s,p)=>s+(+p.actual||0),0);
+            return (
+              <div key={d.id} style={{ display:'flex', alignItems:'center', gap:10, padding:'6px 0', fontSize:13, color:'#64748b', flexWrap:'wrap' }}>
+                <span style={{ flex:'1 1 160px' }}>{d.name}</span>
+                <span style={{ fontSize:11 }}>{d.balance > 0 ? fmt(d.balance)+' left' : 'paid off'}{paid > 0 ? ` · ${fmt(paid)} paid` : ''}</span>
+                <span style={{ fontSize:11 }}>archived {d.archivedYm ? monthLabel(d.archivedYm) : ''}</span>
+                <button onClick={()=>restoreDebt(d.id)} style={{ ...S.btn, padding:'3px 9px', fontSize:12, color:'#60a5fa' }}>Restore</button>
+                <DelBtn onDelete={()=>deleteDebt(d)} title="Delete permanently (removes its history)" />
+              </div>
+            );
+          })}
+          {showArchived && <div style={{ fontSize:11, color:'#475569', marginTop:4 }}>Archived debts stay in the net worth trend for the months before they were archived. Restoring doesn't restart any bills that were ended.</div>}
+        </div>
+      )}
+      {ConfirmDialog}
     </div>
   );
 }
 
-function DebtCard({ debt, ym, onRecord, onUndo, onUpdate, onRemove }) {
+function DebtCard({ debt, ym, onRecord, onUndo, onUpdate, onArchive }) {
   const [payAmt,   setPayAmt]   = useState('');
   const [editing,  setEditing]  = useState(false);
   const [ef,       setEf]       = useState({});
@@ -3295,9 +3499,19 @@ function DebtCard({ debt, ym, onRecord, onUndo, onUpdate, onRemove }) {
         </div>
         <div style={{ display:'flex', gap:4 }}>
           <button onClick={startEdit} style={{ ...S.btn, padding:'5px 9px', fontSize:12, color:'#60a5fa' }}>Edit</button>
-          <DelBtn onDelete={onRemove} title="Delete debt" />
+          <button onClick={onArchive} title="Archive (hide it but keep its history)" style={{ ...S.btn, padding:'5px 9px', fontSize:12, color:'#94a3b8' }}>
+            <i className="fa-solid fa-box-archive" style={{ marginRight:5, fontSize:11 }} />Archive
+          </button>
         </div>
       </div>
+
+      {debt.balance <= 0 && (
+        <div style={{ display:'flex', alignItems:'center', gap:10, flexWrap:'wrap', marginBottom:12, padding:'9px 12px', borderRadius:8, background:'#0c2418', border:'1px solid #14532d', color:'#86efac', fontSize:12 }}>
+          <i className="fa-solid fa-flag-checkered" />
+          <span style={{ flex:1 }}>Paid off. Archive it to clear it from this list and end any linked bills.</span>
+          <button onClick={onArchive} style={{ ...S.btn, padding:'4px 10px', fontSize:12, background:'#14532d', color:'#dcfce7' }}>Archive</button>
+        </div>
+      )}
 
       {/* Stats */}
       <div className="stat-row" style={{ display:'flex', gap:12, flexWrap:'wrap', marginBottom:14 }}>
@@ -3388,7 +3602,7 @@ function ChartLegend({ series }) {
   );
 }
 
-function ChartTooltip({ title, series, values, valuePrefix, x, y }) {
+function ChartTooltip({ title, series, values, valuePrefix, valueSuffix='', x, y }) {
   return (
     <div style={{ position:'absolute', left:x, top:y, transform:'translate(-50%, -110%)', pointerEvents:'none',
       background:'#0c1525', border:'1px solid #334155', borderRadius:10, padding:'9px 14px', fontSize:12,
@@ -3400,7 +3614,7 @@ function ChartTooltip({ title, series, values, valuePrefix, x, y }) {
             <span style={{ display:'inline-block', width:10, height:10, borderRadius:3, background:s.color, marginRight:6 }} />
             {s.label}
           </span>
-          <span style={{ fontWeight:700, color:'#e2e8f0' }}>{valuePrefix}{Math.round(values[s.key]||0).toLocaleString('en-US')}</span>
+          <span style={{ fontWeight:700, color:'#e2e8f0' }}>{values[s.key] === null || values[s.key] === undefined ? '—' : valuePrefix + (valueSuffix ? (+values[s.key]).toFixed(1) : Math.round(values[s.key]).toLocaleString('en-US')) + valueSuffix}</span>
         </div>
       ))}
     </div>
@@ -3460,16 +3674,18 @@ function BarChart({ categories, series, data, height=200, valuePrefix='$' }) {
   );
 }
 
-function LineChart({ categories, series, data, height=200, valuePrefix='$' }) {
+// Values may be null (no data): the line skips them and the tooltip shows a dash.
+function LineChart({ categories, series, data, height=200, valuePrefix='$', valueSuffix='', pointW=50, dashed={} }) {
   const [hoverIdx, setHoverIdx] = useState(null);
   const n = categories.length;
   if (n === 0) return null;
   const leftPad=46, rightPad=56, topPad=14, botPad=26;
-  const plotW = Math.max(300, n*50);
+  const plotW = Math.max(300, n*pointW);
   const W = leftPad+rightPad+plotW;
   const H = height;
   const plotH = H-topPad-botPad;
-  const allVals = data.flatMap(d => series.map(s => d[s.key]||0));
+  const isNum = v => v !== null && v !== undefined && isFinite(v);
+  const allVals = data.flatMap(d => series.map(s => d[s.key])).filter(isNum);
   const maxVal = Math.max(1, ...allVals) * 1.15;
   const minVal = Math.min(0, ...allVals) * 1.15; // below zero only when a value is negative (e.g. net worth)
   const xStep = n>1 ? plotW/(n-1) : plotW;
@@ -3477,8 +3693,10 @@ function LineChart({ categories, series, data, height=200, valuePrefix='$' }) {
   const yScale = v => topPad + plotH - ((v-minVal)/(maxVal-minVal))*plotH;
   const yTicks = 4;
   const labelEvery = Math.max(1, Math.ceil(n/12));
+  const hoverVals = hoverIdx !== null ? series.map(s => data[hoverIdx][s.key]).filter(isNum) : [];
   const tooltipX = hoverIdx !== null ? xScale(hoverIdx) : 0;
-  const tooltipY = hoverIdx !== null ? Math.min(...series.map(s => yScale(data[hoverIdx][s.key]||0))) : 0;
+  const tooltipY = hoverVals.length ? Math.min(...hoverVals.map(yScale)) : topPad + plotH/2;
+  const fmtTick = v => Math.abs(v)>=1000 ? (v/1000).toFixed(1)+'k' : (valueSuffix ? v.toFixed(Math.abs(v)<10?1:0) : Math.round(v));
 
   const handleMove = (e) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -3486,6 +3704,13 @@ function LineChart({ categories, series, data, height=200, valuePrefix='$' }) {
     const localX = (e.clientX - rect.left) / scaleFactor;
     let idx = Math.round((localX-leftPad)/xStep);
     setHoverIdx(Math.max(0, Math.min(n-1, idx)));
+  };
+  // Runs of consecutive numeric points, so gaps (null) break the line.
+  const segments = key => {
+    const out = []; let cur = [];
+    data.forEach((d,i) => { if (isNum(d[key])) cur.push(`${xScale(i)},${yScale(d[key])}`); else if (cur.length) { out.push(cur); cur = []; } });
+    if (cur.length) out.push(cur);
+    return out;
   };
 
   return (
@@ -3497,35 +3722,36 @@ function LineChart({ categories, series, data, height=200, valuePrefix='$' }) {
             return (
               <g key={i}>
                 <line x1={leftPad} x2={W-rightPad} y1={y} y2={y} stroke="#1e293b" strokeWidth={1} />
-                <text x={leftPad-8} y={y+3} textAnchor="end" fontSize={10} fill="#475569">{Math.abs(v)>=1000?(v/1000).toFixed(1)+'k':Math.round(v)}</text>
+                <text x={leftPad-8} y={y+3} textAnchor="end" fontSize={10} fill="#475569">{fmtTick(v)}</text>
               </g>
             );
           })}
           {minVal < 0 && <line x1={leftPad} x2={W-rightPad} y1={yScale(0)} y2={yScale(0)} stroke="#475569" strokeWidth={1} />}
+          {series.map(s => segments(s.key).map((seg, si) => seg.length === 1
+            ? <circle key={s.key+si} cx={seg[0].split(',')[0]} cy={seg[0].split(',')[1]} r={3} fill={s.color} />
+            : <polyline key={s.key+si} points={seg.join(' ')} fill="none" stroke={s.color} strokeWidth={2.5} strokeLinejoin="round" strokeLinecap="round" strokeDasharray={dashed[s.key] ? '6,4' : undefined} />))}
           {series.map(s => {
-            const pts = data.map((d,i)=>`${xScale(i)},${yScale(d[s.key]||0)}`).join(' ');
-            return <polyline key={s.key} points={pts} fill="none" stroke={s.color} strokeWidth={2.5} strokeLinejoin="round" strokeLinecap="round" />;
-          })}
-          {series.map(s => {
-            const val = data[n-1]?.[s.key]||0;
-            const x = xScale(n-1), y = yScale(val);
+            let li = n-1; while (li >= 0 && !isNum(data[li]?.[s.key])) li--;
+            if (li < 0) return null;
+            const val = data[li][s.key];
+            const x = xScale(li), y = yScale(val);
             return (
               <g key={s.key}>
                 <circle cx={x} cy={y} r={5} fill={s.color} stroke="#0f1117" strokeWidth={2} />
-                <text x={x+10} y={y+4} fontSize={10} fill={s.color} fontWeight="600">{valuePrefix}{Math.round(val).toLocaleString('en-US')}</text>
+                <text x={x+10} y={y+4} fontSize={10} fill={s.color} fontWeight="600">{valuePrefix}{valueSuffix ? val.toFixed(1) : Math.round(val).toLocaleString('en-US')}{valueSuffix}</text>
               </g>
             );
           })}
           {hoverIdx!==null && <line x1={xScale(hoverIdx)} x2={xScale(hoverIdx)} y1={topPad} y2={topPad+plotH} stroke="#334155" strokeWidth={1} strokeDasharray="4,3" />}
-          {hoverIdx!==null && series.map(s => (
-            <circle key={s.key} cx={xScale(hoverIdx)} cy={yScale(data[hoverIdx][s.key]||0)} r={5} fill={s.color} stroke="#0f1117" strokeWidth={2} />
+          {hoverIdx!==null && series.filter(s => isNum(data[hoverIdx][s.key])).map(s => (
+            <circle key={s.key} cx={xScale(hoverIdx)} cy={yScale(data[hoverIdx][s.key])} r={5} fill={s.color} stroke="#0f1117" strokeWidth={2} />
           ))}
           {categories.map((c,i) => (i%labelEvery===0) && (
             <text key={i} x={xScale(i)} y={H-8} textAnchor="middle" fontSize={10} fill="#475569">{c}</text>
           ))}
         </svg>
       </div>
-      {hoverIdx!==null && <ChartTooltip title={categories[hoverIdx]} series={series} values={data[hoverIdx]} valuePrefix={valuePrefix} x={tooltipX} y={tooltipY} />}
+      {hoverIdx!==null && <ChartTooltip title={categories[hoverIdx]} series={series} values={data[hoverIdx]} valuePrefix={valuePrefix} valueSuffix={valueSuffix} x={tooltipX} y={tooltipY} />}
       <ChartLegend series={series} />
     </div>
   );
@@ -3587,7 +3813,7 @@ function StackedAreaChart({ categories, series, data, height=200, valuePrefix='$
 }
 
 // Donut with a centre total and a legend showing each slice's amount and share. Slices at or below 0 are left out.
-function DonutChart({ slices, centerLabel, size=170, thickness=26 }) {
+function DonutChart({ slices, centerLabel, size=170, thickness=26, onSelect, selected }) {
   const [hover, setHover] = useState(null);
   const items = slices.filter(s => s.value > 0);
   const total = items.reduce((s, x) => s + x.value, 0);
@@ -3605,7 +3831,7 @@ function DonutChart({ slices, centerLabel, size=170, thickness=26 }) {
               strokeWidth={hover === i ? thickness + 6 : thickness}
               strokeDasharray={`${Math.max(0, len - (items.length > 1 ? 2 : 0))} ${c}`} strokeDashoffset={-offset}
               transform={`rotate(-90 ${size/2} ${size/2})`} style={{ cursor:'pointer', transition:'stroke-width 0.15s' }}
-              onMouseEnter={()=>setHover(i)} onMouseLeave={()=>setHover(null)} />
+              onMouseEnter={()=>setHover(i)} onMouseLeave={()=>setHover(null)} onClick={()=>onSelect && onSelect(s.label)} />
           );
           offset += len;
           return el;
@@ -3615,8 +3841,8 @@ function DonutChart({ slices, centerLabel, size=170, thickness=26 }) {
       </svg>
       <div style={{ flex:'1 1 150px', minWidth:150 }}>
         {items.map((s, i) => (
-          <div key={s.label} onMouseEnter={()=>setHover(i)} onMouseLeave={()=>setHover(null)}
-            style={{ display:'flex', alignItems:'center', gap:8, fontSize:12, padding:'4px 0', opacity: hover === null || hover === i ? 1 : 0.5 }}>
+          <div key={s.label} onMouseEnter={()=>setHover(i)} onMouseLeave={()=>setHover(null)} onClick={()=>onSelect && onSelect(s.label)}
+            style={{ display:'flex', alignItems:'center', gap:8, fontSize:12, padding:'4px 6px', margin:'0 -6px', borderRadius:6, cursor: onSelect ? 'pointer' : 'default', background: selected === s.label ? '#0f1117' : 'transparent', opacity: hover === null || hover === i ? 1 : 0.5 }}>
             <span style={{ width:10, height:10, borderRadius:3, background:s.color, flexShrink:0 }} />
             <span style={{ flex:1, color:'#94a3b8' }}>{s.label}</span>
             <span style={{ fontWeight:600, color:'#e2e8f0' }}>{fmt(s.value)}</span>
@@ -3630,166 +3856,414 @@ function DonutChart({ slices, centerLabel, size=170, thickness=26 }) {
 }
 
 // ── Summary Dashboard ─────────────────────────────────────────────────────────
-function AnnualSummary({ year, setYear, months, bills }) {
-  const rows = buildAnnualData(year, months, bills);
-  const totalIncome   = rows.reduce((s,r)=>s+r.income,0);
-  const totalExpense  = rows.reduce((s,r)=>s+r.expenseActual,0);
-  const net           = totalIncome-totalExpense;
-  const savingsRate   = totalIncome>0 ? (net/totalIncome*100) : 0;
-  const incomeExpenseSeries = [
-    { key:'income',        label:'Income',  color:'#34d399' },
-    { key:'expenseActual', label:'Expense', color:'#f87171' },
-  ];
-  const budgetActualSeries = [
-    { key:'expensePlanned', label:'Budgeted', color:'#60a5fa' },
-    { key:'expenseActual',  label:'Actual',   color:'#fbbf24' },
-  ];
-  const labels = rows.map(r=>r.label);
-
-  return (
-    <div style={S.card}>
-      <SectionHeader icon="fa-chart-bar" title="Annual Summary" accent={ACCENT.budget}>
-        <div style={{ display:'flex', alignItems:'center', gap:6 }}>
-          <button onClick={()=>setYear(y=>y-1)} style={{ ...S.btn, padding:'5px 10px' }}><i className="fa-solid fa-chevron-left" style={{ fontSize:11 }} /></button>
-          <span style={{ fontSize:14, fontWeight:600, minWidth:60, textAlign:'center' }}>{year}</span>
-          <button onClick={()=>setYear(y=>y+1)} style={{ ...S.btn, padding:'5px 10px' }}><i className="fa-solid fa-chevron-right" style={{ fontSize:11 }} /></button>
-        </div>
-      </SectionHeader>
-      <div className="stat-row" style={{ display:'flex', gap:10, flexWrap:'wrap', marginBottom:16 }}>
-        <StatCard label="Total Income"  value={fmt(totalIncome)}  color="#34d399" icon="fa-arrow-trend-up" />
-        <StatCard label="Total Expense" value={fmt(totalExpense)} color="#f87171" icon="fa-arrow-trend-down" />
-        <StatCard label="Net"           value={fmtS(net)}         color={net>=0?'#34d399':'#f87171'} icon="fa-scale-balanced" />
-        <StatCard label="Savings Rate"  value={savingsRate.toFixed(1)+'%'} color={savingsRate>=0?'#60a5fa':'#f87171'} icon="fa-percent" />
-      </div>
-      <div style={{ marginBottom:22 }}>
-        <div style={{ fontSize:12, color:'#94a3b8', marginBottom:8, fontWeight:600 }}>Income vs Expense by Month</div>
-        <BarChart categories={labels} series={incomeExpenseSeries} data={rows} />
-      </div>
-      <div>
-        <div style={{ fontSize:12, color:'#94a3b8', marginBottom:8, fontWeight:600 }}>Budgeted vs Actual Trend</div>
-        <LineChart categories={labels} series={budgetActualSeries} data={rows} />
-      </div>
-    </div>
-  );
-}
-
-function BillsSummary({ ym, setYm, months, bills }) {
-  const rows = billsBreakdownForMonth(ym, months, bills);
-  const totalPlanned = rows.reduce((s,r)=>s+r.planned,0);
-  const totalPaid    = rows.reduce((s,r)=>s+r.actual,0);
-  const unpaidCount  = rows.filter(r=>!r.isPaid).length;
-  const series = [
-    { key:'planned', label:'Planned', color:'#60a5fa' },
-    { key:'actual',  label:'Paid',    color:'#fbbf24' },
-  ];
-  const labels = rows.map(r=>r.name);
-
-  return (
-    <div style={S.card}>
-      <SectionHeader icon="fa-receipt" title="Bills Summary" accent={ACCENT.bills}>
-        <div style={{ display:'flex', alignItems:'center', gap:6 }}>
-          <button onClick={()=>setYm(adjMonth(ym,-1))} style={{ ...S.btn, padding:'5px 10px' }}><i className="fa-solid fa-chevron-left" style={{ fontSize:11 }} /></button>
-          <span className="section-nav-label" style={{ fontSize:13, fontWeight:600, minWidth:130, textAlign:'center' }}>{monthLabel(ym)}</span>
-          <button onClick={()=>setYm(adjMonth(ym,+1))} style={{ ...S.btn, padding:'5px 10px' }}><i className="fa-solid fa-chevron-right" style={{ fontSize:11 }} /></button>
-        </div>
-      </SectionHeader>
-      <div className="stat-row" style={{ display:'flex', gap:10, flexWrap:'wrap', marginBottom:16 }}>
-        <StatCard label="Total Planned" value={fmt(totalPlanned)} color="#60a5fa" icon="fa-clipboard-list" />
-        <StatCard label="Total Paid"    value={fmt(totalPaid)}    color="#fbbf24" icon="fa-circle-check" />
-        <StatCard label="Unpaid Bills"  value={String(unpaidCount)} color={unpaidCount>0?'#f87171':'#34d399'} icon="fa-circle-exclamation" />
-      </div>
-      {rows.length===0
-        ? <EmptyState icon="fa-receipt" message="No bills data for this month." />
-        : <BarChart categories={labels} series={series} data={rows} />}
-    </div>
-  );
-}
-
-function ExpenseSummary({ ym, setYm, months }) {
-  const rows     = categoryTotalsForMonth(ym, months);
-  const prevRows = categoryTotalsForMonth(adjMonth(ym,-1), months);
-  const prevSpentByCat = Object.fromEntries(prevRows.map(r=>[r.cat, r.spent]));
-
-  const totalBudget = rows.reduce((s,r)=>s+r.budget,0);
-  const totalSpent  = rows.reduce((s,r)=>s+r.spent,0);
-  const variance    = totalBudget-totalSpent;
-  const series = [
-    { key:'budget', label:'Budgeted', color:'#60a5fa' },
-    { key:'spent',  label:'Spent',    color:'#fbbf24' },
-  ];
-  const labels = rows.map(r=>r.cat);
-
-  const trendRows = [];
-  let cursor = ym;
-  const window = [];
-  for (let i=0;i<6;i++) { window.unshift(cursor); cursor = adjMonth(cursor,-1); }
-  window.forEach(m => {
-    const catRows = categoryTotalsForMonth(m, months);
-    trendRows.push({ ym:m, label: monthLabel(m).slice(0,3), budget: catRows.reduce((s,r)=>s+r.budget,0), spent: catRows.reduce((s,r)=>s+r.spent,0) });
-  });
-
-  // MoM delta helpers
-  const momDelta = (cat, spent) => {
-    const prev = prevSpentByCat[cat];
-    if (!prev || prev === 0) return null;
-    return ((spent - prev) / prev) * 100;
+// Two-column flow diagram: money in on the left, where it went on the right. Bands are sized by amount.
+function FlowChart({ sources, targets }) {
+  const src = sources.filter(s => s.value > 0.005), tgt = targets.filter(t => t.value > 0.005);
+  const total = tgt.reduce((s, t) => s + t.value, 0);
+  if (!total || !src.length) return <p style={{ fontSize:12, color:'#475569' }}>No income or spending recorded for this period.</p>;
+  const W = 680, gap = 8, nodeW = 12, x0 = 150, x1 = W - 210;
+  const H = Math.max(200, tgt.length * 30 + 20);
+  const scale = (H - 20 - gap * (Math.max(tgt.length, src.length) - 1)) / total;
+  const place = (list) => {
+    const used = list.reduce((s, n) => s + n.value * scale, 0) + gap * (list.length - 1);
+    let y = 10 + (H - 20 - used) / 2;
+    return list.map(n => { const h = Math.max(1, n.value * scale); const r = { ...n, y, h }; y += h + gap; return r; });
   };
-
+  const L = place(src), R = place(tgt);
+  // Greedy pairing: fill targets in order from sources in order.
+  const links = [];
+  const lo = L.map(n => ({ ...n, off: 0, left: n.value })), ro = R.map(n => ({ ...n, off: 0, left: n.value }));
+  let si = 0;
+  ro.forEach(t => {
+    while (t.left > 0.005 && si < lo.length) {
+      const s = lo[si], v = Math.min(s.left, t.left);
+      links.push({ v, sy: s.y + s.off, ty: t.y + t.off, h: v * scale, color: t.color });
+      s.off += v * scale; t.off += v * scale; s.left -= v; t.left -= v;
+      if (s.left <= 0.005) si++;
+    }
+  });
+  const xm = (x0 + nodeW + x1) / 2;
+  const totalIn = src.reduce((s, n) => s + n.value, 0);
+  // Keep right-hand labels at least 15px apart so thin bands don't overlap their text.
+  const labelY = []; R.forEach((n, i) => { const c = n.y + n.h/2 + 4; labelY.push(i ? Math.max(c, labelY[i-1] + 15) : c); });
+  const overflow = Math.max(0, (labelY[labelY.length-1] || 0) - H + 6);
   return (
-    <div style={S.card}>
-      <SectionHeader icon="fa-bag-shopping" title="Expense Summary" accent={ACCENT.tithe}>
-        <div style={{ display:'flex', alignItems:'center', gap:6 }}>
-          <button onClick={()=>setYm(adjMonth(ym,-1))} style={{ ...S.btn, padding:'5px 10px' }}><i className="fa-solid fa-chevron-left" style={{ fontSize:11 }} /></button>
-          <span className="section-nav-label" style={{ fontSize:13, fontWeight:600, minWidth:130, textAlign:'center' }}>{monthLabel(ym)}</span>
-          <button onClick={()=>setYm(adjMonth(ym,+1))} style={{ ...S.btn, padding:'5px 10px' }}><i className="fa-solid fa-chevron-right" style={{ fontSize:11 }} /></button>
-        </div>
-      </SectionHeader>
-      <div className="stat-row" style={{ display:'flex', gap:10, flexWrap:'wrap', marginBottom:16 }}>
-        <StatCard label="Total Budgeted" value={fmt(totalBudget)} color="#60a5fa" icon="fa-sliders" />
-        <StatCard label="Total Spent"    value={fmt(totalSpent)}  color="#fbbf24" icon="fa-bag-shopping" />
-        <StatCard label="Variance"       value={fmtS(variance)}   color={variance>=0?'#34d399':'#f87171'} icon="fa-chart-simple" />
-      </div>
-      {rows.length===0
-        ? <EmptyState icon="fa-sliders" message="No category budgets or spend this month." />
-        : (
-          <div style={{ marginBottom:22 }}>
-            <div style={{ fontSize:12, color:'#94a3b8', marginBottom:8, fontWeight:600 }}>Budget vs Actual by Category</div>
-            <BarChart categories={labels} series={series} data={rows} />
-            {/* MoM delta table */}
-            <div style={{ marginTop:14, display:'flex', flexWrap:'wrap', gap:6 }}>
-              {rows.map(r => {
-                const delta = momDelta(r.cat, r.spent);
-                if (delta === null) return null;
-                const up = delta > 0;
-                const badge = Math.abs(delta) < 1 ? null : (
-                  <span style={{ fontSize:11, color: up ? '#f87171' : '#34d399', background: up ? '#1c0a0a' : '#052e16', border:`1px solid ${up?'#7f1d1d':'#14532d'}`, borderRadius:6, padding:'1px 6px', whiteSpace:'nowrap' }}>
-                    <i className={`fa-solid fa-arrow-${up?'up':'down'}`} style={{ fontSize:9, marginRight:3 }} />
-                    {Math.abs(Math.round(delta))}% vs last mo
-                  </span>
-                );
-                if (!badge) return null;
-                return <div key={r.cat} style={{ display:'flex', alignItems:'center', gap:5 }}><span style={{ fontSize:12, color:'#94a3b8' }}>{r.cat}</span>{badge}</div>;
-              })}
-            </div>
-          </div>
-        )}
-      <div>
-        <div style={{ fontSize:12, color:'#94a3b8', marginBottom:8, fontWeight:600 }}>Spend Trend (last 6 months)</div>
-        <LineChart categories={trendRows.map(r=>r.label)} series={series} data={trendRows} />
-      </div>
-    </div>
+    <svg viewBox={`0 0 ${W} ${H + overflow}`} width="100%" style={{ display:'block', maxWidth:W }}>
+      {links.map((k, i) => (
+        <path key={i} d={`M${x0+nodeW},${k.sy} C${xm},${k.sy} ${xm},${k.ty} ${x1},${k.ty} L${x1},${k.ty+k.h} C${xm},${k.ty+k.h} ${xm},${k.sy+k.h} ${x0+nodeW},${k.sy+k.h} Z`}
+          fill={k.color} fillOpacity={0.28} stroke="none" />
+      ))}
+      {L.map(n => (
+        <g key={'l'+n.label}>
+          <rect x={x0} y={n.y} width={nodeW} height={n.h} rx={2} fill={n.color} />
+          <text x={x0-8} y={n.y + n.h/2 - 2} textAnchor="end" fontSize={11} fill="#e2e8f0" fontWeight="600">{n.label}</text>
+          <text x={x0-8} y={n.y + n.h/2 + 12} textAnchor="end" fontSize={10} fill="#94a3b8">{fmt(n.value)}</text>
+        </g>
+      ))}
+      {R.map((n, i) => (
+        <g key={'r'+n.label}>
+          <rect x={x1} y={n.y} width={nodeW} height={n.h} rx={2} fill={n.color} />
+          <text x={x1+nodeW+8} y={labelY[i]} fontSize={11} fill="#e2e8f0">
+            {n.label} <tspan fill="#94a3b8">{fmt(n.value)} · {Math.round(n.value / totalIn * 100)}%</tspan>
+          </text>
+        </g>
+      ))}
+    </svg>
   );
 }
 
-function SummaryDashboard({ months, bills }) {
-  const [year, setYear] = useState(new Date().getFullYear());
-  const [billsYm, setBillsYm] = useState(curYM());
-  const [expYm,   setExpYm]   = useState(curYM());
+const CAT_PALETTE = ['#60a5fa','#f472b6','#fbbf24','#34d399','#a78bfa','#fb923c','#38bdf8','#f87171','#4ade80','#c084fc','#facc15','#94a3b8'];
+const pctBadge = (d, goodWhenDown = true) => {
+  if (d === null || !isFinite(d) || Math.abs(d) < 1) return <span style={{ fontSize:11, color:'#475569' }}>—</span>;
+  const up = d > 0, good = goodWhenDown ? !up : up;
   return (
-    <div>
-      <AnnualSummary year={year} setYear={setYear} months={months} bills={bills} />
-      <BillsSummary ym={billsYm} setYm={setBillsYm} months={months} bills={bills} />
-      <ExpenseSummary ym={expYm} setYm={setExpYm} months={months} />
+    <span style={{ fontSize:11, color: good ? '#34d399' : '#f87171', background: good ? '#052e16' : '#1c0a0a', border:`1px solid ${good?'#14532d':'#7f1d1d'}`, borderRadius:6, padding:'1px 6px', whiteSpace:'nowrap' }}>
+      <i className={`fa-solid fa-arrow-${up?'up':'down'}`} style={{ fontSize:9, marginRight:3 }} />{Math.abs(Math.round(d))}%
+    </span>
+  );
+};
+
+function SummaryDashboard({ months, bills, income, funds, sched }) {
+  const nowYm = curYM();
+  const [mode, setMode] = useState('12M');
+  const [ym, setYm]     = useState(nowYm);
+  const [year, setYear] = useState(+nowYm.slice(0,4));
+  const [selCat, setSelCat] = useState(null);
+  const ms = ym => monthSummary(ym, months, bills, income, funds, sched);
+
+  const yms  = summaryMonths(mode, ym, year, nowYm);
+  const rows = yms.map(ms);
+  const data = rows.filter(r => r.has);
+  const tot  = sumSummaries(rows);
+  const multi = yms.length > 1;
+  const focusYm = yms.length ? yms[yms.length - 1] : nowYm;
+  const includesNow = yms.includes(nowYm);
+  const nowLabel = monthLabel(nowYm).split(' ')[0];
+  const periodLabel = mode === 'month' ? monthLabel(ym) : mode === 'year' ? String(year) : yms.length ? `${monthLabel(yms[0]).slice(0,3)} ${yms[0].slice(0,4)} – ${monthLabel(focusYm).slice(0,3)} ${focusYm.slice(0,4)}` : '';
+  const chartRows = data.map(r => ({ ...r, label: r.label + (r.ym === nowYm ? '*' : ''), savingsRateV: r.savingsRate, flexPos: Math.max(0, r.everyday) }));
+
+  // Prior period of the same length, for change badges on the stat cards.
+  const priorYms = yms.length ? yms.map(m => adjMonth(m, -yms.length)) : [];
+  const prior = sumSummaries(priorYms.map(ms));
+  // Only compare when the prior period has as many months of data, so a half-empty history doesn't look like a jump.
+  const priorOk = prior.months > 0 && prior.months >= tot.months;
+  const chg = (a, b) => priorOk && b ? (a - b) / Math.abs(b) * 100 : null;
+
+  // Category view: totals for the period, compared with the 3 months before it (monthly averages).
+  const before3 = [1,2,3].map(i => adjMonth(yms[0] || nowYm, -i)).map(ms).filter(r => r.has);
+  const avgBefore = c => before3.length ? before3.reduce((s, r) => s + (r.catSpent[c] || 0), 0) / before3.length : null;
+  const nMon = Math.max(1, tot.months);
+  const cats = Object.keys({ ...tot.catSpent, ...tot.catBudgetBy })
+    .map(c => ({ cat: c, spent: tot.catSpent[c] || 0, budget: tot.catBudgetBy[c] || 0, perMonth: (tot.catSpent[c] || 0) / nMon, avg: avgBefore(c) }))
+    .filter(c => Math.abs(c.spent) > 0.005 || c.budget > 0)
+    .sort((a, b) => b.spent - a.spent);
+  const catColor = {}; cats.forEach((c, i) => { catColor[c.cat] = CAT_PALETTE[i % CAT_PALETTE.length]; });
+  const selTxns = selCat ? tot.txns.filter(t => t.cat === selCat).sort((a, b) => (b.date || '').localeCompare(a.date || '')) : [];
+
+  // Flow diagram for the period.
+  const posCats = cats.filter(c => c.spent > 0);
+  const topCats = posCats.slice(0, 5), restCats = posCats.slice(5).reduce((s, c) => s + c.spent, 0);
+  const outs = [
+    { label:'Bills', value: tot.bills, color:'#f87171' },
+    { label:'Giving', value: tot.giving, color:'#fbbf24' },
+    ...topCats.map(c => ({ label: c.cat, value: c.spent, color: catColor[c.cat] })),
+    ...(restCats > 0 ? [{ label:'Other spending', value: restCats, color:'#94a3b8' }] : []),
+    { label:'Saved to funds', value: tot.saved, color:'#38bdf8' },
+  ];
+  const outTotal = outs.reduce((s, o) => s + Math.max(0, o.value), 0);
+  const left = tot.income - outTotal;
+  const flowTargets = left > 0 ? [...outs, { label:'Left over', value: left, color:'#34d399' }] : outs;
+  const flowSources = [{ label:'Income', value: tot.income, color:'#34d399' }, ...(left < 0 ? [{ label:'Beyond income', value: -left, color:'#f87171' }] : [])];
+
+  // Spending pace for the focus month vs last month and the 3-month average.
+  const [fy, fm] = focusYm.split('-').map(Number);
+  const daysIn = new Date(fy, fm, 0).getDate();
+  const curCum = dailyCumulative(ms(focusYm), focusYm);
+  const lastCum = (months||{})[adjMonth(focusYm, -1)] ? dailyCumulative(ms(adjMonth(focusYm, -1)), adjMonth(focusYm, -1)) : [];
+  const avgCums = [1,2,3].map(i => adjMonth(focusYm, -i)).filter(m => (months||{})[m]).map(m => dailyCumulative(ms(m), m));
+  const today = new Date().getDate();
+  const paceRows = Array.from({ length: daysIn }, (_, d) => ({
+    label: String(d + 1),
+    cur: focusYm === nowYm && d + 1 > today ? null : curCum[d],
+    last: lastCum.length ? lastCum[Math.min(d, lastCum.length - 1)] : null,
+    avg: avgCums.length ? avgCums.reduce((s, c) => s + c[Math.min(d, c.length - 1)], 0) / avgCums.length : null,
+  }));
+  const paceDay = focusYm === nowYm ? Math.min(today, daysIn) : daysIn;
+  const paceNow = curCum[paceDay - 1] || 0, paceLast = lastCum.length ? lastCum[Math.min(paceDay, lastCum.length) - 1] : null;
+  const paceAvg = paceRows[paceDay - 1]?.avg ?? null;
+
+  // Year over year, by calendar month.
+  const yoyYear = +focusYm.slice(0,4);
+  const yoyRows = Array.from({ length: 12 }, (_, i) => {
+    const mm = String(i + 1).padStart(2,'0');
+    const a = `${yoyYear}-${mm}`, b = `${yoyYear-1}-${mm}`;
+    const ra = a <= nowYm ? ms(a) : null, rb = ms(b);
+    return { label: monthLabel(a).slice(0,3), thisYear: ra && ra.has ? ra.spending : null, lastYear: rb.has ? rb.spending : null, incThis: ra && ra.has ? ra.income : null, incLast: rb.has ? rb.income : null };
+  });
+  const ytdCut = yoyYear === +nowYm.slice(0,4) ? +nowYm.slice(5) : 12;
+  const sumK = (k) => yoyRows.slice(0, ytdCut).reduce((s, r) => s + (r[k] || 0), 0);
+  const hasLastYear = yoyRows.some(r => r.lastYear !== null);
+
+  // Bills over the period.
+  const billAgg = {};
+  data.forEach(r => r.billRows.forEach(b => {
+    const x = billAgg[b.id] || (billAgg[b.id] = { name: b.name, planned: 0, actual: 0, missed: 0, due: 0 });
+    x.planned += b.planned; x.actual += b.actual; x.due++;
+    if (!b.isPaid && r.ym < nowYm) x.missed++;
+  }));
+  const billRows = Object.values(billAgg).sort((a, b) => b.planned - a.planned);
+  const unpaidNow = includesNow ? ms(nowYm).billRows.filter(b => !b.isPaid).length : 0;
+
+  const merchants = topMerchants(tot.txns, 10);
+  const fundRows = Object.entries(tot.fundBy).sort((a, b) => b[1] - a[1]);
+
+  const exportSummary = () => downloadCsv(`budget-summary-${yms[0] || nowYm}-to-${focusYm}.csv`, [
+    ['Month','Income','Bills','Giving','Everyday spending','Total spending','Saved to funds','Left over','Net','Savings rate %','Budgeted','Rollover (not income)'],
+    ...data.map(r => [r.ym, r.income, r.bills, r.giving, r.everyday, r.spending, r.saved, r.leftover, r.net, r.savingsRate === null ? '' : r.savingsRate.toFixed(1), r.budgeted, r.rollover].map(v => typeof v === 'number' ? Math.round(v * 100) / 100 : v)),
+    ['Total', ...[tot.income, tot.bills, tot.giving, tot.everyday, tot.spending, tot.saved, tot.leftover, tot.net].map(v => Math.round(v * 100) / 100), tot.savingsRate === null ? '' : tot.savingsRate.toFixed(1), Math.round(tot.budgeted * 100) / 100, Math.round(tot.rollover * 100) / 100],
+  ]);
+  const exportTxns = () => downloadCsv(`budget-transactions-${yms[0] || nowYm}-to-${focusYm}.csv`, [
+    ['Budget month','Date','Description','Category','Amount','Comment'],
+    ...[...tot.txns].sort((a, b) => (a.date || '').localeCompare(b.date || '')).map(t => [t.ym, t.date, t.desc, t.cat, t.amount, t.comment || '']),
+  ]);
+
+  const nav = (onPrev, onNext, label, canNext) => (
+    <div style={{ display:'flex', alignItems:'center', gap:6 }}>
+      <button onClick={onPrev} style={{ ...S.btn, padding:'5px 10px' }}><i className="fa-solid fa-chevron-left" style={{ fontSize:11 }} /></button>
+      <span style={{ fontSize:13, fontWeight:600, minWidth:110, textAlign:'center' }}>{label}</span>
+      <button onClick={onNext} disabled={!canNext} style={{ ...S.btn, padding:'5px 10px', opacity: canNext ? 1 : 0.35 }}><i className="fa-solid fa-chevron-right" style={{ fontSize:11 }} /></button>
+    </div>
+  );
+  const modeBtn = ([k, l]) => (
+    <button key={k} onClick={()=>{ setMode(k); setSelCat(null); }} style={{ ...S.btn, padding:'5px 11px', fontSize:12, fontWeight:600,
+      background: mode===k ? '#3b82f6' : 'transparent', color: mode===k ? '#fff' : '#94a3b8', border: mode===k ? '1px solid #3b82f6' : '1px solid #1e293b' }}>{l}</button>
+  );
+  const sub = { fontSize:12, color:'#94a3b8', marginBottom:8, fontWeight:600 };
+  const note = { fontSize:11, color:'#475569', marginTop:6, lineHeight:1.5 };
+  const th = { ...S.th, fontSize:11 }, td = { ...S.td, fontSize:12 };
+  const cChg = (a, b, goodDown) => { const d = chg(a, b); return d === null ? 'no earlier data' : (d > 0 ? '▲ ' : '▼ ') + Math.abs(d).toFixed(0) + '% vs prior period'; };
+  const cCol = (a, b, goodDown) => { const d = chg(a, b); if (d === null || Math.abs(d) < 0.5) return '#475569'; return (goodDown ? d < 0 : d > 0) ? '#34d399' : '#f87171'; };
+
+  return (
+    <div className="summary-print">
+      <style>{`@media print {
+        body * { visibility: hidden !important; }
+        .summary-print, .summary-print * { visibility: visible !important; }
+        .summary-print { position: absolute; left: 0; top: 0; width: 100%; }
+        .no-print { display: none !important; }
+        * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      }`}</style>
+
+      {/* Period picker */}
+      <div style={{ ...S.card, display:'flex', alignItems:'center', gap:10, flexWrap:'wrap' }}>
+        <div className="no-print" style={{ display:'flex', gap:4, flexWrap:'wrap' }}>{SUM_MODES.map(modeBtn)}</div>
+        <div className="no-print">
+          {mode === 'month' && nav(()=>setYm(adjMonth(ym,-1)), ()=>setYm(adjMonth(ym,1)), monthLabel(ym), ym < nowYm)}
+          {mode === 'year'  && nav(()=>setYear(y=>y-1), ()=>setYear(y=>y+1), String(year), year < +nowYm.slice(0,4))}
+        </div>
+        <div style={{ flex:1, fontSize:13, color:'#94a3b8', minWidth:140 }}>{periodLabel}{includesNow ? <span style={{ color:'#64748b' }}> · {nowLabel} so far</span> : ''}</div>
+        <div className="no-print" style={{ display:'flex', gap:6, flexWrap:'wrap' }}>
+          <button onClick={exportSummary} style={{ ...S.btn, fontSize:12 }} title="Monthly totals for this period"><i className="fa-solid fa-file-csv" style={{ marginRight:6 }} />Summary CSV</button>
+          <button onClick={exportTxns} style={{ ...S.btn, fontSize:12 }} title="Every transaction in this period"><i className="fa-solid fa-file-csv" style={{ marginRight:6 }} />Transactions CSV</button>
+          <button onClick={()=>window.print()} style={{ ...S.btn, fontSize:12 }}><i className="fa-solid fa-print" style={{ marginRight:6 }} />Print</button>
+        </div>
+      </div>
+
+      {/* Headline numbers */}
+      <div className="stat-row" style={{ display:'flex', gap:10, flexWrap:'wrap', marginBottom:18 }}>
+        <StatCard label="Income"   value={fmt(tot.income)}   color="#34d399" icon="fa-arrow-trend-up"   sub={cChg(tot.income, prior.income)} subColor={cCol(tot.income, prior.income)} />
+        <StatCard label="Spending" value={fmt(tot.spending)} color="#f87171" icon="fa-arrow-trend-down" sub={cChg(tot.spending, prior.spending, true)} subColor={cCol(tot.spending, prior.spending, true)} />
+        <StatCard label="Net"      value={fmtS(tot.net)}     color={tot.net>=0?'#34d399':'#f87171'} icon="fa-scale-balanced" sub={`${fmt(tot.saved)} to funds · ${fmtS(tot.leftover)} left over`} />
+        <StatCard label="Savings Rate" value={tot.savingsRate===null?'—':tot.savingsRate.toFixed(1)+'%'} color={(tot.savingsRate||0)>=0?'#60a5fa':'#f87171'} icon="fa-percent"
+          sub={!priorOk||prior.savingsRate===null||tot.savingsRate===null ? 'of income kept' : `${tot.savingsRate>=prior.savingsRate?'▲':'▼'} ${Math.abs(tot.savingsRate-prior.savingsRate).toFixed(1)} pts vs prior period`} subColor={!priorOk||prior.savingsRate===null||tot.savingsRate===null?'#475569':tot.savingsRate>=prior.savingsRate?'#34d399':'#f87171'} />
+      </div>
+      {tot.months === 0 && <div style={S.card}><EmptyState icon="fa-chart-bar" message="No Month Budget data for this period yet." /></div>}
+
+      {tot.months > 0 && <>
+        {/* Cash flow */}
+        <div style={S.card}>
+          <SectionHeader icon="fa-money-bill-trend-up" title="Cash Flow" accent={ACCENT.budget} />
+          {multi && data.length > 0 && <>
+            <div style={sub}>Income vs spending by month</div>
+            <BarChart categories={chartRows.map(r=>r.label)} series={[{ key:'income', label:'Income', color:'#34d399' },{ key:'spending', label:'Spending', color:'#f87171' }]} data={chartRows} />
+            {data.length > 1 && <>
+              <div style={{ ...sub, marginTop:18 }}>Net and savings rate</div>
+              <LineChart categories={chartRows.map(r=>r.label)} series={[{ key:'net', label:'Net', color:'#60a5fa' }]} data={chartRows} height={160} />
+              <div style={{ height:10 }} />
+              <LineChart categories={chartRows.map(r=>r.label)} series={[{ key:'savingsRateV', label:'Savings rate', color:'#a78bfa' }]} data={chartRows} height={160} valuePrefix="" valueSuffix="%" />
+              <div style={{ ...sub, marginTop:18 }}>Budgeted vs actual</div>
+              <LineChart categories={chartRows.map(r=>r.label)} series={[{ key:'budgeted', label:'Budgeted', color:'#60a5fa' },{ key:'spending', label:'Actual', color:'#fbbf24' }]} data={chartRows} height={170} />
+            </>}
+          </>}
+          <div style={{ ...sub, marginTop: multi ? 18 : 0 }}>Where the money went · {periodLabel}</div>
+          <FlowChart sources={flowSources} targets={flowTargets} />
+          <div style={note}>
+            Income is what you earned; rollover carried over from earlier periods ({fmt(tot.rollover)}) isn't counted again. Giving and bills count once ticked paid.
+            {includesNow && ` ${nowLabel} is still in progress (marked *).`}
+          </div>
+        </div>
+
+        {/* Spending pace */}
+        <div style={S.card}>
+          <SectionHeader icon="fa-gauge-high" title={`Spending Pace · ${monthLabel(focusYm)}`} accent={ACCENT.budget} />
+          <div className="stat-row" style={{ display:'flex', gap:10, flexWrap:'wrap', marginBottom:12 }}>
+            <StatCard label={focusYm === nowYm ? `Spent by day ${paceDay}` : 'Spent this month'} value={fmt(paceNow)} color="#fbbf24" icon="fa-cart-shopping" />
+            <StatCard label="Last month, same day" value={paceLast===null?'—':fmt(paceLast)} color="#94a3b8" icon="fa-clock-rotate-left" sub={paceLast ? (paceNow<=paceLast?'▼ ':'▲ ')+fmt(Math.abs(paceNow-paceLast)) : ''} subColor={paceLast===null?'#475569':paceNow<=paceLast?'#34d399':'#f87171'} />
+            <StatCard label="3-month average" value={paceAvg===null?'—':fmt(paceAvg)} color="#60a5fa" icon="fa-chart-line" sub={paceAvg ? (paceNow<=paceAvg?'▼ ':'▲ ')+fmt(Math.abs(paceNow-paceAvg)) : ''} subColor={paceAvg===null?'#475569':paceNow<=paceAvg?'#34d399':'#f87171'} />
+          </div>
+          <LineChart categories={paceRows.map(r=>r.label)} pointW={20}
+            series={[{ key:'cur', label: monthLabel(focusYm).split(' ')[0], color:'#fbbf24' }, ...(lastCum.length ? [{ key:'last', label:'Last month', color:'#94a3b8' }] : []), ...(avgCums.length ? [{ key:'avg', label:'3-month avg', color:'#60a5fa' }] : [])]}
+            dashed={{ last:true, avg:true }} data={paceRows} />
+          <div style={note}>Running total of paid bills (on their due day) and everyday transactions. Giving and fund transfers aren't included.</div>
+        </div>
+
+        {/* Categories */}
+        <div style={{ display:'flex', gap:14, flexWrap:'wrap' }}>
+          <div style={{ ...S.card, flex:'1 1 320px', minWidth:0 }}>
+            <SectionHeader icon="fa-chart-pie" title="Spending by Category" accent={ACCENT.tithe} />
+            <DonutChart slices={posCats.map(c => ({ label:c.cat, value:Math.round(c.spent*100)/100, color:catColor[c.cat] }))} centerLabel="Everyday" onSelect={c => setSelCat(s => s === c ? null : c)} selected={selCat} />
+            <div style={note}>Click a category to see its transactions.</div>
+          </div>
+          <div style={{ ...S.card, flex:'2 1 420px', minWidth:0, overflowX:'auto' }}>
+            <SectionHeader icon="fa-list" title={selCat ? `${selCat} transactions` : 'Category vs Budget and Average'} accent={ACCENT.tithe}>
+              {selCat && <button onClick={()=>setSelCat(null)} style={{ ...S.btn, fontSize:12 }}>Back to categories</button>}
+            </SectionHeader>
+            {!selCat ? (
+              <table style={{ width:'100%', borderCollapse:'collapse' }}>
+                <thead><tr>{['Category', multi?'Spent':'Spent', 'Budget', multi?'Per month':'', 'Prior 3-mo avg', 'vs avg'].filter(Boolean).map(h=><th key={h} style={th}>{h}</th>)}</tr></thead>
+                <tbody>
+                  {cats.map(c => {
+                    const basis = multi ? c.perMonth : c.spent;
+                    const d = c.avg ? (basis - c.avg) / Math.abs(c.avg) * 100 : null;
+                    const over = c.budget > 0 && c.spent > c.budget;
+                    return (
+                      <tr key={c.cat} onClick={()=>setSelCat(c.cat)} className="clickable-row" style={{ cursor:'pointer', borderBottom:'1px solid #0f1117' }}>
+                        <td style={td}><span style={{ display:'inline-block', width:9, height:9, borderRadius:2, background:catColor[c.cat], marginRight:7 }} />{c.cat}</td>
+                        <td style={{ ...td, fontWeight:600, color: over ? '#f87171' : '#e2e8f0' }}>{fmtS(c.spent)}</td>
+                        <td style={{ ...td, color:'#64748b' }}>{c.budget ? fmt(c.budget) : '—'}</td>
+                        {multi && <td style={td}>{fmtS(c.perMonth)}</td>}
+                        <td style={{ ...td, color:'#64748b' }}>{c.avg === null ? '—' : fmtS(c.avg)}</td>
+                        <td style={td}>{pctBadge(d)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            ) : (
+              <div style={{ maxHeight:360, overflowY:'auto' }}>
+                {selTxns.map(t => (
+                  <div key={t.id} style={{ display:'flex', gap:10, padding:'6px 0', borderBottom:'1px solid #0f1117', fontSize:12 }}>
+                    <span style={{ color:'#64748b', minWidth:78 }}>{t.date}</span>
+                    <span style={{ flex:1, minWidth:0, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{t.desc}{t.comment ? <span style={{ color:'#64748b' }}> · {t.comment}</span> : ''}</span>
+                    <span style={{ fontWeight:600, color: t.amount < 0 ? '#34d399' : '#e2e8f0' }}>{fmtS(t.amount)}</span>
+                  </div>
+                ))}
+                {!selTxns.length && <div style={{ fontSize:12, color:'#475569' }}>No transactions in this category for the period.</div>}
+                <div style={{ ...note, textAlign:'right' }}>{selTxns.length} transaction{selTxns.length===1?'':'s'} · {fmtS(selTxns.reduce((s,t)=>s+(+t.amount||0),0))}</div>
+              </div>
+            )}
+            {!selCat && <div style={note}>{multi ? 'Per month is the average across this period. ' : ''}"vs avg" compares with the three months before this period. Credits and refunds net against their category.</div>}
+          </div>
+        </div>
+
+        {/* Fixed vs flexible */}
+        <div style={S.card}>
+          <SectionHeader icon="fa-scale-unbalanced-flip" title="Fixed vs Flexible" accent={ACCENT.budget} />
+          {(() => {
+            const totalSp = tot.fixed + Math.max(0, tot.everyday);
+            const fixedPct = totalSp > 0 ? tot.fixed / totalSp * 100 : 0;
+            return (
+              <>
+                <div style={{ display:'flex', justifyContent:'space-between', fontSize:12, marginBottom:6 }}>
+                  <span style={{ color:'#f87171' }}>Fixed (bills + giving) {fmt(tot.fixed)} · {fixedPct.toFixed(0)}%</span>
+                  <span style={{ color:'#fbbf24' }}>Flexible (everyday) {fmtS(tot.everyday)} · {(100-fixedPct).toFixed(0)}%</span>
+                </div>
+                <div style={{ display:'flex', height:12, borderRadius:6, overflow:'hidden', background:'#0f1117', marginBottom:14 }}>
+                  <div style={{ width:`${fixedPct}%`, background:'#f87171' }} />
+                  <div style={{ flex:1, background:'#fbbf24' }} />
+                </div>
+              </>
+            );
+          })()}
+          {multi && data.length > 0 && <BarChart categories={chartRows.map(r=>r.label)} series={[{ key:'fixed', label:'Fixed', color:'#f87171' },{ key:'flexPos', label:'Flexible', color:'#fbbf24' }]} data={chartRows} />}
+          <div style={note}>Fixed costs are hard to change month to month; flexible spending is where cuts usually come from.</div>
+        </div>
+
+        {/* Merchants + savings */}
+        <div style={{ display:'flex', gap:14, flexWrap:'wrap' }}>
+          <div style={{ ...S.card, flex:'2 1 420px', minWidth:0, overflowX:'auto' }}>
+            <SectionHeader icon="fa-store" title="Top Merchants" accent={ACCENT.tithe} />
+            {merchants.length ? (
+              <table style={{ width:'100%', borderCollapse:'collapse' }}>
+                <thead><tr>{['Merchant','Category','Visits','Avg','Total'].map(h=><th key={h} style={th}>{h}</th>)}</tr></thead>
+                <tbody>
+                  {merchants.map(m => (
+                    <tr key={m.key} style={{ borderBottom:'1px solid #0f1117' }}>
+                      <td style={{ ...td, fontWeight:600 }}>{m.name}</td>
+                      <td style={{ ...td, color:'#64748b' }}>{m.cat}</td>
+                      <td style={td}>{m.count}</td>
+                      <td style={td}>{fmt(m.avg)}</td>
+                      <td style={{ ...td, fontWeight:600, color:'#fbbf24' }}>{fmt(m.total)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : <p style={{ fontSize:12, color:'#475569' }}>No transactions in this period.</p>}
+            <div style={note}>Grouped by cleaned-up transaction description. Bills aren't included.</div>
+          </div>
+          <div style={{ ...S.card, flex:'1 1 280px', minWidth:0 }}>
+            <SectionHeader icon="fa-piggy-bank" title="Savings" accent={ACCENT.budget} />
+            <div style={{ display:'flex', justifyContent:'space-between', fontSize:13, padding:'4px 0' }}><span style={{ color:'#94a3b8' }}>Saved to sinking funds</span><span style={{ fontWeight:700, color:'#38bdf8' }}>{fmt(tot.saved)}</span></div>
+            <div style={{ display:'flex', justifyContent:'space-between', fontSize:13, padding:'4px 0' }}><span style={{ color:'#94a3b8' }}>Left over (not assigned)</span><span style={{ fontWeight:700, color: tot.leftover>=0?'#34d399':'#f87171' }}>{fmtS(tot.leftover)}</span></div>
+            <div style={{ display:'flex', justifyContent:'space-between', fontSize:13, padding:'6px 0', borderTop:'1px solid #0f1117', marginTop:4 }}><span style={{ color:'#e2e8f0' }}>Net kept</span><span style={{ fontWeight:700 }}>{fmtS(tot.net)}</span></div>
+            {fundRows.length > 0 && <div style={{ ...sub, marginTop:12 }}>By fund</div>}
+            {fundRows.map(([name, v]) => (
+              <div key={name} style={{ display:'flex', justifyContent:'space-between', fontSize:12, padding:'3px 0', color:'#94a3b8' }}><span>{name}</span><span style={{ color:'#e2e8f0' }}>{fmt(v)}</span></div>
+            ))}
+            <div style={note}>Savings rate counts both: money moved into funds and money left unspent.</div>
+          </div>
+        </div>
+
+        {/* Bills */}
+        <div style={{ ...S.card, overflowX:'auto' }}>
+          <SectionHeader icon="fa-receipt" title="Bills" accent={ACCENT.bills} />
+          <div className="stat-row" style={{ display:'flex', gap:10, flexWrap:'wrap', marginBottom:14 }}>
+            <StatCard label="Planned" value={fmt(tot.billsPlanned)} color="#60a5fa" icon="fa-clipboard-list" />
+            <StatCard label="Paid"    value={fmt(tot.bills)}        color="#fbbf24" icon="fa-circle-check" />
+            <StatCard label={includesNow ? `Unpaid in ${nowLabel}` : 'Missed'} value={String(includesNow ? unpaidNow : billRows.reduce((s,b)=>s+b.missed,0))} color={(includesNow ? unpaidNow : billRows.some(b=>b.missed)) ? '#f87171' : '#34d399'} icon="fa-circle-exclamation" />
+          </div>
+          {billRows.length ? (
+            <table style={{ width:'100%', borderCollapse:'collapse' }}>
+              <thead><tr>{['Bill','Times due','Planned','Paid','Not paid (past months)'].map(h=><th key={h} style={th}>{h}</th>)}</tr></thead>
+              <tbody>
+                {billRows.map(b => (
+                  <tr key={b.name} style={{ borderBottom:'1px solid #0f1117' }}>
+                    <td style={{ ...td, fontWeight:600 }}>{b.name}</td>
+                    <td style={td}>{b.due}</td>
+                    <td style={td}>{fmt(b.planned)}</td>
+                    <td style={{ ...td, color:'#fbbf24' }}>{fmt(b.actual)}</td>
+                    <td style={{ ...td, color: b.missed ? '#f87171' : '#475569' }}>{b.missed || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : <p style={{ fontSize:12, color:'#475569' }}>No bills due in this period.</p>}
+        </div>
+
+        {/* Year over year */}
+        <div style={S.card}>
+          <SectionHeader icon="fa-calendar-week" title={`Year over Year · ${yoyYear} vs ${yoyYear-1}`} accent={ACCENT.budget} />
+          {hasLastYear ? <>
+            <div className="stat-row" style={{ display:'flex', gap:10, flexWrap:'wrap', marginBottom:14 }}>
+              <StatCard label={`Spending ${ytdCut<12?'Jan–'+monthLabel(`${yoyYear}-${String(ytdCut).padStart(2,'0')}`).slice(0,3):yoyYear}`} value={fmt(sumK('thisYear'))} color="#f87171" icon="fa-arrow-trend-down"
+                sub={sumK('lastYear') ? `${sumK('thisYear')>sumK('lastYear')?'▲':'▼'} ${Math.abs((sumK('thisYear')-sumK('lastYear'))/sumK('lastYear')*100).toFixed(0)}% vs ${fmt(sumK('lastYear'))} last year` : ''} subColor={sumK('thisYear')>sumK('lastYear')?'#f87171':'#34d399'} />
+              <StatCard label="Income, same months" value={fmt(sumK('incThis'))} color="#34d399" icon="fa-arrow-trend-up"
+                sub={sumK('incLast') ? `${sumK('incThis')>=sumK('incLast')?'▲':'▼'} ${Math.abs((sumK('incThis')-sumK('incLast'))/sumK('incLast')*100).toFixed(0)}% vs ${fmt(sumK('incLast'))}` : ''} subColor={sumK('incThis')>=sumK('incLast')?'#34d399':'#f87171'} />
+            </div>
+            <BarChart categories={yoyRows.map(r=>r.label)} series={[{ key:'lastYear', label:`${yoyYear-1} spending`, color:'#64748b' },{ key:'thisYear', label:`${yoyYear} spending`, color:'#f87171' }]} data={yoyRows.map(r=>({ ...r, thisYear:r.thisYear||0, lastYear:r.lastYear||0 }))} />
+          </> : <p style={{ fontSize:12, color:'#475569' }}>No Month Budget data for {yoyYear-1} yet, so there's nothing to compare against.</p>}
+        </div>
+      </>}
     </div>
   );
 }
@@ -4062,6 +4536,7 @@ const debtPayYm = (key, p) => (p && p.ym) || String(key).slice(0, 7);
 // backwards from the next later snapshot (or today's balance) by adding back the payments logged in between.
 // Interest isn't modeled, so rebuilt months run slightly low. Nothing is guessed before the first payment or snapshot.
 function debtValueAt(d, ym, nowYm) {
+  if (d.archived && ym >= (d.archivedYm || nowYm)) return null;
   if (ym >= nowYm) return ym === nowYm ? d.balance : null;
   const s = d.snapshots || {};
   if (s[ym] !== undefined && s[ym] !== null) return s[ym];
@@ -4138,6 +4613,7 @@ function netWorthChange(accounts, debts, nowYm) {
     out.any = true; out.dAssets += n - p; out.baseAssets += p;
   });
   (debts || []).forEach(d => {
+    if (d.archived) return;
     const p = debtValueAt(d, prevYm, nowYm);
     if (p === null) return;
     out.any = true; out.dDebts += d.balance - p; out.baseDebts += p;
@@ -4165,7 +4641,7 @@ function autoSnapshotAccounts(accounts, ym) {
 function autoSnapshotDebts(debts, ym) {
   let changed = false;
   const next = debts.map(d => {
-    if ((d.snapshots || {})[ym] === d.balance) return d;
+    if (d.archived || (d.snapshots || {})[ym] === d.balance) return d;
     changed = true;
     return { ...d, snapshots: { ...(d.snapshots || {}), [ym]: d.balance } };
   });
@@ -4199,6 +4675,7 @@ function sfApplyImport(months, rows, bills, three, funds, income) {
         ...cur,
         paid: { ...(cur.paid || {}), [bill.id]: true },
         estimatedBillAmounts: est ? { ...(cur.estimatedBillAmounts || {}), [bill.id]: r.amount } : cur.estimatedBillAmounts,
+        billAmts: est ? cur.billAmts : { ...(cur.billAmts || {}), [bill.id]: bill.amount },
       };
       if (bill.linkedDebtId) debtUps.push({ debtId: bill.linkedDebtId, billId: bill.id, ym: r.ym, amt: est ? r.amount : bill.amount });
       marked++;
@@ -4735,7 +5212,7 @@ function Accounts({ accounts, setAccounts, debts, bills, linkedIds = [] }) {
   const active   = accounts.filter(a => !a.archived);
   const archived = accounts.filter(a => a.archived);
   const totalAssets = active.reduce((s,a)=>s+a.balance, 0);
-  const totalDebt   = debts.reduce((s,d)=>s+d.balance, 0);
+  const totalDebt   = debts.filter(d=>!d.archived).reduce((s,d)=>s+d.balance, 0);
   const netWorth    = totalAssets - totalDebt;
 
   // Change since last month-end (like for like) for the stat cards.
@@ -4753,7 +5230,7 @@ function Accounts({ accounts, setAccounts, debts, bills, linkedIds = [] }) {
   // Net worth trend for the chosen range (snapshots, carried forward; debts rebuilt from logged payments).
   const startYm = rangeStartYm(range, nowYm, accounts, debts);
   const trendData = buildNetWorthTrend(accounts, debts, startYm, nowYm);
-  const hasDebt = debts.length > 0 || trendData.some(r => r.debts > 0);
+  const hasDebt = debts.some(d=>!d.archived) || trendData.some(r => r.debts > 0);
   const nwSeries = [
     { key:'net', label:'Net Worth', color:'#60a5fa' },
     { key:'assets', label:'Assets', color:'#34d399' },
