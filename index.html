@@ -465,12 +465,14 @@ function useRemoteEditWatch(uid, currentUserEmail, onRemoteEdit) {
 // useDB: syncs a value to Firestore under the shared doc.
 function useDB(key, init, uid) {
   const [val, setVal] = useState(init);
+  const [ready, setReady] = useState(false);
   const loaded = useRef(false);
   const uidRef = useRef(uid);
   uidRef.current = uid;
 
   useEffect(() => {
     loaded.current = false;
+    setReady(false);
     if (!uid) return;
     userDoc(uid).get().then(snap => {
       if (snap.exists && snap.data()[key] !== undefined) {
@@ -483,6 +485,7 @@ function useDB(key, init, uid) {
         } catch {}
       }
       loaded.current = true;
+      setReady(true);
     }).catch(console.error);
   }, [uid, key]);
 
@@ -494,7 +497,8 @@ function useDB(key, init, uid) {
     });
   }, [key]);
 
-  return [val, set];
+  // Third value: true once this field has been read from the database (used to hold off auto bank sync).
+  return [val, set, ready];
 }
 
 // ── Save indicator ────────────────────────────────────────────────────────────
@@ -964,16 +968,30 @@ function BudgetApp({ user }) {
 
   const [tab,    setTab]    = useState('overview');
   const [ym,     setYm]     = useDB('bgt_ym',             curYM(),            uid);
-  const [months, setMonths] = useDB('bgt_months',         {},                 uid);
-  const [bills,  setBills]  = useDB('bgt_bills',          DEF_BILLS,          uid);
-  const [income, setIncome] = useDB('bgt_income_sources', DEF_INCOME_SOURCES, uid);
-  const [funds,  setFunds]  = useDB('bgt_funds',          DEF_FUNDS,          uid);
+  const [months, setMonths, monthsReady] = useDB('bgt_months',         {},                 uid);
+  const [bills,  setBills,  billsReady]  = useDB('bgt_bills',          DEF_BILLS,          uid);
+  const [income, setIncome, incomeReady] = useDB('bgt_income_sources', DEF_INCOME_SOURCES, uid);
+  const [funds,  setFunds,  fundsReady]  = useDB('bgt_funds',          DEF_FUNDS,          uid);
   const [debts,  setDebts]  = useDB('bgt_debts',          DEF_DEBTS,          uid);
-  const [sched,  setSched]  = useDB('bgt_payschedule',    DEF_PAYSCHEDULE,    uid);
-  const [cats,   setCats]   = useDB('bgt_categories',     DEF_CATEGORIES,     uid);
-  const [accounts, setAccounts] = useDB('bgt_accounts',    DEF_ACCOUNTS,       uid);
-  const [sf, setSf] = useDB('bgt_simplefin', {}, uid);
+  const [sched,  setSched,  schedReady]  = useDB('bgt_payschedule',    DEF_PAYSCHEDULE,    uid);
+  const [cats,   setCats,   catsReady]   = useDB('bgt_categories',     DEF_CATEGORIES,     uid);
+  const [accounts, setAccounts, accountsReady] = useDB('bgt_accounts',    DEF_ACCOUNTS,       uid);
+  const [sf, setSf, sfReady] = useDB('bgt_simplefin', {}, uid);
   const [sfReview, setSfReview] = useState(null);
+  const bank = useBankSync({ sf, setSf, review: sfReview, setReview: setSfReview, months, sched, bills, funds, income, cats, setAccounts });
+
+  // Sync once when the app opens, after everything the sync reads or writes has loaded.
+  const autoSyncTried = useRef(false);
+  const syncDataReady = monthsReady && billsReady && incomeReady && fundsReady && schedReady && catsReady && accountsReady && sfReady;
+  useEffect(() => {
+    if (autoSyncTried.current || !syncDataReady) return;
+    autoSyncTried.current = true;
+    if (!sf.accessUrl || sf.autoSync === false) return;
+    const now = Date.now();
+    if (sf.lastSync && now - sf.lastSync < SF_AUTO_EVERY_MS) return;
+    if ((sf.syncTimes || []).filter(t => now - t < 86400000).length >= SF_AUTO_MAX_PER_DAY) return;
+    bank.sync({ auto: true });
+  }, [syncDataReady]);
   const [overviewLayout, setOverviewLayout] = useDB('bgt_overview_layout', {
     order: ['payschedule','income','bills','categories'],
     collapsed: {}
@@ -1129,8 +1147,8 @@ function BudgetApp({ user }) {
         {tab==='debts'         && <Debts debts={debts} setDebts={setDebts} ym={ym} income={income} />}
         {tab==='accounts'      && (
           <>
-            <BankSyncPanel sf={sf} setSf={setSf} review={sfReview} setReview={setSfReview} months={months} sched={sched} bills={bills} funds={funds} income={income} cats={cats} accounts={accounts} setAccounts={setAccounts} importBankTxns={importBankTxns} />
-            <Accounts accounts={accounts} setAccounts={setAccounts} debts={debts} bills={bills} />
+            <BankSyncPanel sf={sf} setSf={setSf} review={sfReview} setReview={setSfReview} months={months} sched={sched} bills={bills} funds={funds} income={income} cats={cats} accounts={accounts} setAccounts={setAccounts} importBankTxns={importBankTxns} bank={bank} />
+            <Accounts accounts={accounts} setAccounts={setAccounts} debts={debts} bills={bills} linkedIds={Object.values(sf.links || {})} />
           </>
         )}
         {tab==='summary'       && <SummaryDashboard months={months} bills={bills} />}
@@ -3829,6 +3847,108 @@ function sfLinkedBalances(data, links) {
   return sums;
 }
 
+// SimpleFIN has no account-type field, so guess from holdings, the account name and the institution.
+const SF_INVEST_NAME = /\b(brokerage|invest(ing|ment|ments)?|ira|roth|401\s*\(?k\)?|403\s*\(?b\)?|457\s*\(?b\)?|hsa|retire(ment)?|pension|tsp|529|espp|rsu|stocks?|equit(y|ies)|mutual funds?|etf|crypto|bitcoin)\b/i;
+const SF_INVEST_ORG  = /fidelity|vanguard|schwab|e\s*\*?\s*trade|robinhood|wealthfront|betterment|merrill|edward\s*jones|ameriprise|t\.?\s*rowe|empower|voya|tiaa|webull|acorns|stash|coinbase|interactive brokers|principal financial|john hancock|transamerica|guideline|morgan stanley/i;
+function sfGuessType(name, org, hasHoldings) {
+  const n = name || '';
+  if (/checking/i.test(n)) return 'Checking';
+  if (hasHoldings || SF_INVEST_NAME.test(n) || SF_INVEST_ORG.test(org || '')) return 'Investment';
+  if (/sav/i.test(n)) return 'Savings';
+  return 'Checking';
+}
+
+// Month-end balances for one bank account, worked backwards from today's balance through its transactions.
+// Only months whose end falls inside the fetched window are returned, because older ones would be missing transactions.
+// Not valid for investment accounts: market gains and losses never show up as transactions.
+function sfMonthEndBalances(acct, startSec, todayYm) {
+  const bal = parseFloat(acct.balance);
+  if (!isFinite(bal)) return {};
+  const txns = (acct.transactions || []).filter(t => !t.pending).map(t => {
+    const ep = t.posted > 0 ? t.posted : t.transacted_at;
+    return ep > 0 ? { date: sfLocalDate(ep), amt: parseFloat(t.amount) || 0 } : null;
+  }).filter(Boolean);
+  const startDate = sfLocalDate(startSec);
+  const out = {};
+  let ym = adjMonth(todayYm, -1);
+  for (let i = 0; i < 12; i++) {
+    const nextFirst = adjMonth(ym, 1) + '-01';      // the month ends just before this date
+    if (nextFirst <= startDate) break;               // window doesn't reach back to this month's end
+    const after = txns.filter(t => t.date >= nextFirst).reduce((s, t) => s + t.amt, 0);
+    out[ym] = Math.round((bal - after) * 100) / 100;
+    ym = adjMonth(ym, -1);
+  }
+  return out;
+}
+
+// Month-end history per Accounts-tab account (summed when several bank accounts feed one). A month is kept only
+// when every bank account linked to that tab account has a value for it. Accounts with holdings are skipped.
+function sfLinkedHistory(data, links, startSec, todayYm) {
+  const per = {};
+  (data.accounts || []).forEach(a => {
+    const target = (links || {})[a.id];
+    if (!target) return;
+    const h = (a.holdings && a.holdings.length) ? null : sfMonthEndBalances(a, startSec, todayYm);
+    (per[target] = per[target] || []).push(h);
+  });
+  const out = {};
+  Object.entries(per).forEach(([target, list]) => {
+    if (list.some(h => !h)) return;
+    const res = {};
+    Object.keys(list[0]).forEach(ym => {
+      if (list.every(h => h[ym] !== undefined)) res[ym] = Math.round(list.reduce((s, h) => s + h[ym], 0) * 100) / 100;
+    });
+    if (Object.keys(res).length) out[target] = res;
+  });
+  return out;
+}
+
+// Push synced balances into Accounts-tab accounts and record them as monthly snapshots.
+// Snapshots written by sync are flagged in snapAuto; a value typed by hand is never overwritten.
+// Past-month history is skipped for Investment accounts (it can't be rebuilt from transactions).
+function sfApplyBalances(accounts, sums, hist, todayYm) {
+  return accounts.map(a => {
+    const has = sums[a.id] !== undefined;
+    const h = a.type === 'Investment' ? null : (hist || {})[a.id];
+    if (!has && !h) return a;
+    const snaps = { ...(a.snapshots || {}) };
+    const auto = { ...(a.snapAuto || {}) };
+    const put = (ym, v) => { if (snaps[ym] === undefined || auto[ym]) { snaps[ym] = v; auto[ym] = true; } };
+    if (h) Object.entries(h).forEach(([ym, v]) => put(ym, v));
+    if (has) put(todayYm, sums[a.id]);
+    return { ...a, balance: has ? sums[a.id] : a.balance, snapshots: snaps, snapAuto: auto };
+  });
+}
+
+// Asset trend rows ending at endYm. The current month uses the live balance. A month with no snapshot carries
+// forward that account's last earlier snapshot. Leading months with no data at all are dropped instead of plotted as $0.
+const CASH_TYPES = ['Checking', 'Savings', 'Cash'];
+function buildAssetTrend(accounts, endYm, count = 12, nowYm = curYM()) {
+  const yms = [];
+  let c = endYm;
+  for (let i = 0; i < count; i++) { yms.unshift(c); c = adjMonth(c, -1); }
+  const rows = yms.map(ym => {
+    let total = 0, cash = 0, inv = 0, any = false;
+    (accounts || []).forEach(a => {
+      const s = a.snapshots || {};
+      let v = ym === nowYm ? a.balance : s[ym];
+      if (v === undefined || v === null) {
+        const prev = Object.keys(s).filter(k => k < ym && s[k] !== null && s[k] !== undefined).sort().pop();
+        if (prev && ym < nowYm) v = s[prev];
+      }
+      if (v === undefined || v === null || !isFinite(v)) return;
+      any = true;
+      total += v;
+      if (a.type === 'Investment') inv += v;
+      else if (CASH_TYPES.includes(a.type)) cash += v;
+    });
+    const r2 = x => Math.round(x * 100) / 100;
+    return { ym, label: monthLabel(ym).slice(0, 3) + (ym.endsWith('-01') ? ' ' + ym.slice(2, 4) : ''), assets: r2(total), cash: r2(cash), inv: r2(inv), any };
+  });
+  const first = rows.findIndex(r => r.any);
+  return first < 0 ? [] : rows.slice(first);
+}
+
 // Pure import step. Each row goes where its destination says:
 //   bill:<id>     -> marks the bill paid (no transaction)
 //   fund:<id>     -> money moved INTO the sinking fund. Leaving checking: a Month Budget contribution for that
@@ -3968,12 +4088,76 @@ function sfBuildRows({ data, haveIds, accountsOff, months, sched, bills, funds, 
   return { rows };
 }
 
-function BankSyncPanel({ sf, setSf, review, setReview, months, sched, bills, funds, income, cats, accounts, setAccounts, importBankTxns }) {
-  const [token, setToken] = useState('');
+// What SimpleFIN actually returned per account, so "nothing new" can be told apart from "the bank feed is stale".
+function sfDiagnose(data, haveIds, accountsOff, nowSec) {
+  return (data.accounts || []).map(a => {
+    const d = { id: a.id, name: a.name || 'Account', off: !!accountsOff[a.id], fetched: 0, pending: 0, handled: 0, fresh: 0, newest: 0, balanceDate: +a['balance-date'] || 0 };
+    (a.transactions || []).forEach(t => {
+      d.fetched++;
+      if (t.pending) { d.pending++; return; }
+      const ep = t.transacted_at > 0 ? t.transacted_at : t.posted;
+      if (ep > d.newest) d.newest = ep;
+      if (haveIds.has(`${a.conn_id || ''}:${a.id}:${t.id}`)) d.handled++;
+      else if (parseFloat(t.amount)) d.fresh++;
+    });
+    d.stale = d.balanceDate > 0 && nowSec - d.balanceDate > 3 * 86400;
+    return d;
+  });
+}
+
+const SF_AUTO_EVERY_MS = 6 * 3600000; // auto-sync on app open at most every 6 hours
+const SF_AUTO_MAX_PER_DAY = 10;        // and never once half the daily request budget is used
+
+// Sync state lives in App (not the Accounts tab) so the app can sync on open and balances are fresh everywhere.
+function useBankSync({ sf, setSf, review, setReview, months, sched, bills, funds, income, cats, setAccounts }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  const [doneMsg, setDoneMsg] = useState('');
   const [lookback, setLookback] = useState('30');
+  const [autoAt, setAutoAt] = useState(null);
+  const catNames = (cats || []).map(c => c.name);
+
+  const sync = async (opts = {}) => {
+    setBusy(true); setErr('');
+    try {
+      const now = Date.now();
+      const times = (sf.syncTimes || []).filter(t => now - t < 86400000);
+      if (times.length >= SF_MAX_REQ_PER_DAY) throw new Error('Sync limit reached for today. SimpleFIN allows about 24 requests per day, so try again tomorrow.');
+      setSf(c => ({ ...c, syncTimes: [...times, now] }));
+      const startSec = Math.floor(now / 1000) - (+lookback) * 86400;
+      const data = await sfFetchAccounts(sf.accessUrl, startSec);
+      const haveIds = new Set(Object.keys(sf.handled || {}));
+      Object.values(months).forEach(m => (m.txns || []).forEach(t => { if (t.sfId) haveIds.add(t.sfId); }));
+      const diag = sfDiagnose(data, haveIds, sf.accountsOff || {}, Math.floor(now / 1000));
+      const { rows } = sfBuildRows({
+        data, haveIds, accountsOff: sf.accountsOff || {}, months, sched, bills, funds, income, catNames,
+        suggestions: buildSuggestions(months || {}), prevRows: review ? review.rows : [],
+      });
+      const sums = sfLinkedBalances(data, sf.links);
+      const hist = sfLinkedHistory(data, sf.links, startSec, curYM());
+      if (Object.keys(sums).length) setAccounts(prev => sfApplyBalances(prev, sums, hist, curYM()));
+      const errors = (data.errlist || []).map(e => e.msg || e.code)
+        .concat((data.errors || []).map(e => typeof e === 'string' ? e : (e.msg || e.code || '')))
+        .filter(Boolean);
+      const nowSec = Math.floor(now / 1000);
+      setSf(c => {
+        const handled = {};
+        Object.entries(c.handled || {}).forEach(([k, v]) => { if (v > nowSec - 200 * 86400) handled[k] = v; });
+        const accounts = (data.accounts || []).map(a => ({ id: a.id, name: a.name, org: (a.org && (a.org.name || a.org.domain)) || '', balance: parseFloat(a.balance), date: a['balance-date'] || 0, holdings: !!(a.holdings && a.holdings.length) }));
+        return { ...c, lastSync: now, handled, accounts };
+      });
+      setReview({ rows, errors, diag, at: now });
+      if (opts.auto) setAutoAt(now);
+    } catch (e) { setErr(opts.auto ? 'Automatic sync failed: ' + e.message : e.message); }
+    setBusy(false);
+  };
+
+  return { busy, setBusy, err, setErr, lookback, setLookback, sync, autoAt };
+}
+
+function BankSyncPanel({ sf, setSf, review, setReview, months, sched, bills, funds, income, cats, accounts, setAccounts, importBankTxns, bank }) {
+  const [token, setToken] = useState('');
+  const [doneMsg, setDoneMsg] = useState('');
+  const { busy, setBusy, err, setErr, lookback, setLookback, autoAt } = bank;
   const { ask: confirmAsk, Dialog: ConfirmDialog } = useConfirm();
   const catNames = (cats || []).map(c => c.name);
   const connected = !!sf.accessUrl;
@@ -3995,10 +4179,10 @@ function BankSyncPanel({ sf, setSf, review, setReview, months, sched, bills, fun
   );
 
   // Copy bank balances into the Accounts-tab accounts the user linked to them.
-  const pushBalances = (rawAccounts, links) => {
-    const sums = sfLinkedBalances({ accounts: rawAccounts }, links);
-    if (!Object.keys(sums).length) return;
-    setAccounts(prev => prev.map(a => sums[a.id] !== undefined ? { ...a, balance: sums[a.id] } : a));
+  // Uses the balances saved from the last sync, so linking doesn't spend a SimpleFIN request.
+  const pushBalances = links => {
+    const sums = sfLinkedBalances({ accounts: sfAccounts }, links);
+    if (Object.keys(sums).length) setAccounts(prev => sfApplyBalances(prev, sums, null, curYM()));
   };
   const setLink = (sfId, appId) => {
     const links = { ...(sf.links || {}) };
@@ -4006,43 +4190,17 @@ function BankSyncPanel({ sf, setSf, review, setReview, months, sched, bills, fun
       const src = sfAccounts.find(a => a.id === sfId);
       if (!src) return;
       const id = uid();
-      setAccounts(p => [...p, { id, name: src.name, type: /sav/i.test(src.name) ? 'Savings' : 'Checking', balance: isFinite(src.balance) ? src.balance : 0, snapshots: {} }]);
+      const bal = isFinite(src.balance) ? src.balance : 0;
+      setAccounts(p => [...p, { id, name: src.name, type: sfGuessType(src.name, src.org, src.holdings), balance: bal, snapshots: { [curYM()]: bal }, snapAuto: { [curYM()]: true } }]);
       links[sfId] = id;
     } else if (appId) links[sfId] = appId;
     else delete links[sfId];
     setSf(c => ({ ...c, links }));
-    if (appId !== '__new__') pushBalances(sfAccounts, links);
+    if (appId !== '__new__') pushBalances(links);
   };
 
-  const sync = async () => {
-    setBusy(true); setErr(''); setDoneMsg('');
-    try {
-      const now = Date.now();
-      const times = (sf.syncTimes || []).filter(t => now - t < 86400000);
-      if (times.length >= SF_MAX_REQ_PER_DAY) throw new Error('Sync limit reached for today. SimpleFIN allows about 24 requests per day, so try again tomorrow.');
-      setSf(c => ({ ...c, syncTimes: [...times, now] }));
-      const data = await sfFetchAccounts(sf.accessUrl, Math.floor(now / 1000) - (+lookback) * 86400);
-      const haveIds = new Set(Object.keys(sf.handled || {}));
-      Object.values(months).forEach(m => (m.txns || []).forEach(t => { if (t.sfId) haveIds.add(t.sfId); }));
-      const { rows } = sfBuildRows({
-        data, haveIds, accountsOff: sf.accountsOff || {}, months, sched, bills, funds, income, catNames,
-        suggestions: buildSuggestions(months || {}), prevRows: review ? review.rows : [],
-      });
-      pushBalances(data.accounts, sf.links);
-      const errors = (data.errlist || []).map(e => e.msg || e.code)
-        .concat((data.errors || []).map(e => typeof e === 'string' ? e : (e.msg || e.code || '')))
-        .filter(Boolean);
-      const nowSec = Math.floor(now / 1000);
-      setSf(c => {
-        const handled = {};
-        Object.entries(c.handled || {}).forEach(([k, v]) => { if (v > nowSec - 200 * 86400) handled[k] = v; });
-        const accounts = (data.accounts || []).map(a => ({ id: a.id, name: a.name, org: (a.org && (a.org.name || a.org.domain)) || '', balance: parseFloat(a.balance), date: a['balance-date'] || 0 }));
-        return { ...c, lastSync: now, handled, accounts };
-      });
-      setReview({ rows, errors, at: now });
-    } catch (e) { setErr(e.message); }
-    setBusy(false);
-  };
+  const sync = () => { setDoneMsg(''); return bank.sync(); };
+  const toggleAuto = () => setSf(c => ({ ...c, autoSync: c.autoSync === false }));
 
   const updRow = (key, patch) => setReview(rv => ({ ...rv, rows: rv.rows.map(r => r.key === key ? { ...r, ...patch } : r) }));
   const setAll = checked => setReview(rv => ({ ...rv, rows: rv.rows.map(r => ({ ...r, checked })) }));
@@ -4133,7 +4291,7 @@ function BankSyncPanel({ sf, setSf, review, setReview, months, sched, bills, fun
       {connected && (
         <>
           <div style={{ ...note, marginTop:10, marginBottom:10 }}>
-            {sf.lastSync ? <>Last synced {new Date(sf.lastSync).toLocaleString()}. </> : <>Not synced yet. </>}
+            {sf.lastSync ? <>Last synced {new Date(sf.lastSync).toLocaleString()}{autoAt === sf.lastSync ? ' (automatically, when the app opened)' : ''}. </> : <>Not synced yet. </>}
             Banks post transactions after they clear, so recent purchases can take a few days to show up. Paychecks and transfers in appear as credits, unchecked by default.
           </div>
           {sfAccounts.length > 0 && (
@@ -4156,7 +4314,30 @@ function BankSyncPanel({ sf, setSf, review, setReview, months, sched, bills, fun
                   </select>
                 </div>
               ))}
-              <div style={{ fontSize:11, color:'#475569' }}>The checkbox applies on the next sync. A linked account's balance in the Accounts tab updates every sync.</div>
+              <div style={{ fontSize:11, color:'#475569' }}>The checkbox only controls importing transactions; untick investment accounts to keep trades and dividends out of your budget. A linked account's balance and this month's snapshot update every sync either way.</div>
+            </div>
+          )}
+          <label style={{ display:'flex', alignItems:'center', gap:8, fontSize:12, color:'#94a3b8', marginBottom:12, cursor:'pointer' }}>
+            <input type="checkbox" checked={sf.autoSync !== false} onChange={toggleAuto} />
+            Sync automatically when the app opens (at most every 6 hours)
+          </label>
+
+          {review && review.diag && review.diag.length > 0 && (
+            <div style={{ marginBottom:12, padding:'9px 12px', borderRadius:8, background:'#0f1117', fontSize:12, lineHeight:1.7, color:'#64748b' }}>
+              <div style={S.lbl}>What SimpleFIN returned</div>
+              {review.diag.map(d => {
+                const dt = sec => shortDate(new Date(sec * 1000));
+                return (
+                  <div key={d.id} style={{ opacity:d.off?0.5:1 }}>
+                    <span style={{ color:'#94a3b8' }}>{d.name}{d.off ? ' (not importing)' : ''}</span>
+                    {': '}
+                    {d.balanceDate ? <>bank data as of <span style={{ color:d.stale?'#fbbf24':'#94a3b8' }}>{dt(d.balanceDate)}</span></> : 'no balance date'}
+                    {d.newest ? <>, newest transaction {dt(d.newest)}</> : ', no transactions in range'}
+                    {' · '}{d.fetched} fetched, {d.handled} already handled, {d.pending} pending, {d.fresh} new
+                    {d.stale && <div style={{ color:'#fbbf24' }}>SimpleFIN has not received fresh data from this bank in over 3 days. Open SimpleFIN Bridge and check Financial Institutions for a reconnect or re-login prompt.</div>}
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -4280,7 +4461,7 @@ function BankSyncPanel({ sf, setSf, review, setReview, months, sched, bills, fun
   );
 }
 
-function Accounts({ accounts, setAccounts, debts, bills }) {
+function Accounts({ accounts, setAccounts, debts, bills, linkedIds = [] }) {
   const [showAdd, setShowAdd] = useState(false);
   const [newAcc, setNewAcc] = useState({ name:'', type:'Checking', balance:'' });
   const [editId, setEditId] = useState(null);
@@ -4305,8 +4486,16 @@ function Accounts({ accounts, setAccounts, debts, bills }) {
     setAccounts(p=>p.map(a=>a.id!==editId?a:{ ...a, name:editAcc.name, type:editAcc.type, balance:parseFloat(editAcc.balance)||0 }));
     setEditId(null);
   };
+  // A typed value is manual (bank sync won't overwrite it). Clearing the box removes the snapshot so sync can fill it again.
   const recordSnapshot = (id, ym, val) => {
-    setAccounts(p=>p.map(a=>a.id!==id?a:{ ...a, snapshots:{ ...(a.snapshots||{}), [ym]: parseFloat(val)||0 } }));
+    setAccounts(p=>p.map(a=>{
+      if (a.id!==id) return a;
+      const snapshots = { ...(a.snapshots||{}) };
+      const { [ym]: _, ...snapAuto } = a.snapAuto || {};
+      if (val === '' || val === null) delete snapshots[ym];
+      else snapshots[ym] = parseFloat(val)||0;
+      return { ...a, snapshots, snapAuto };
+    }));
   };
   const deleteAccount = id => setAccounts(p=>p.filter(a=>a.id!==id));
 
@@ -4314,17 +4503,15 @@ function Accounts({ accounts, setAccounts, debts, bills }) {
   const totalDebt   = debts.reduce((s,d)=>s+d.balance, 0);
   const netWorth    = totalAssets - totalDebt;
 
-  // Build net worth trend from snapshots (last 12 months)
-  const trendMonths = [];
-  let cur = snapshotYm;
-  for (let i=0;i<12;i++) { trendMonths.unshift(cur); cur = adjMonth(cur,-1); }
-
-  const trendData = trendMonths.map(m => {
-    const assets = accounts.reduce((s,a) => s + ((a.snapshots||{})[m] ?? (m===snapshotYm ? a.balance : null)), 0);
-    return { label: monthLabel(m).slice(0,3), assets: assets || 0 };
-  });
-
-  const trendSeries = [{ key:'assets', label:'Total Assets', color:'#34d399' }];
+  // Asset trend: last 12 months ending this month, built from snapshots (bank sync records them for linked accounts).
+  const trendData = buildAssetTrend(accounts, curYM(), 12);
+  const hasInv  = accounts.some(a => a.type === 'Investment');
+  const hasCash = accounts.some(a => CASH_TYPES.includes(a.type));
+  const trendSeries = [
+    { key:'assets', label:'Total Assets', color:'#34d399' },
+    ...(hasInv && hasCash ? [{ key:'cash', label:'Cash', color:'#38bdf8' }, { key:'inv', label:'Investments', color:'#a78bfa' }] : []),
+  ];
+  const linkedSet = new Set(linkedIds);
 
   return (
     <div>
@@ -4409,12 +4596,21 @@ function Accounts({ accounts, setAccounts, debts, bills }) {
               <button onClick={()=>setSnapshotYm(adjMonth(snapshotYm,+1))} style={{ ...S.btn, padding:'5px 10px' }}><i className="fa-solid fa-chevron-right" style={{ fontSize:11 }} /></button>
             </div>
           </SectionHeader>
-          <p style={{ fontSize:12, color:'#475569', marginBottom:12 }}>Record end-of-month balances to build a net worth trend over time.</p>
+          <p style={{ fontSize:12, color:'#475569', marginBottom:12, lineHeight:1.6 }}>
+            End-of-month balances for the asset trend. Accounts linked to bank sync fill in automatically: each sync records this month's balance,
+            and checking and savings accounts also get past month-ends rebuilt from their transactions. Investment accounts can't be rebuilt that way,
+            so their history starts from the first sync. Typing a value overrides sync for that month; clear the box to hand it back.
+          </p>
           {accounts.map(a => {
             const snap = (a.snapshots||{})[snapshotYm];
+            const isAuto = snap !== undefined && !!(a.snapAuto||{})[snapshotYm];
             return (
               <div key={a.id} style={{ display:'flex', alignItems:'center', gap:10, marginBottom:8 }}>
-                <span style={{ flex:1, fontSize:13 }}>{a.name}</span>
+                <span style={{ flex:1, fontSize:13 }}>
+                  {a.name}
+                  {linkedSet.has(a.id) && <i className="fa-solid fa-link" title="Linked to bank sync" style={{ marginLeft:6, fontSize:10, color:'#38bdf8' }} />}
+                </span>
+                <span style={{ fontSize:10, minWidth:44, textAlign:'center', color: isAuto ? '#38bdf8' : '#475569' }}>{snap === undefined ? '' : isAuto ? 'synced' : 'manual'}</span>
                 <span style={{ fontSize:11, color:'#475569', minWidth:70 }}>{a.type}</span>
                 <input type="number" step="0.01" placeholder={fmt(a.balance)}
                   value={snap !== undefined ? snap : ''}
@@ -4433,7 +4629,12 @@ function Accounts({ accounts, setAccounts, debts, bills }) {
       {accounts.length > 0 && (
         <div style={S.card}>
           <SectionHeader icon="fa-chart-line" title="Asset Trend (12 months)" accent={ACCENT.accounts} />
-          <LineChart categories={trendData.map(r=>r.label)} series={trendSeries} data={trendData} />
+          {trendData.length > 1
+            ? <LineChart categories={trendData.map(r=>r.label)} series={trendSeries} data={trendData} />
+            : <p style={{ fontSize:12, color:'#475569' }}>Only this month so far ({fmt(totalAssets)}). The trend fills in as bank syncs or your snapshots add more months.</p>}
+          {trendData.length > 1 && trendData.length < 12 && (
+            <div style={{ fontSize:11, color:'#475569', marginTop:6 }}>Starts {monthLabel(trendData[0].ym)}, the earliest month with a balance on record.</div>
+          )}
         </div>
       )}
     </div>
