@@ -894,7 +894,7 @@ function EmptyState({ icon, message, action }) {
   );
 }
 
-function StatCard({ label, value, color, sub, icon }) {
+function StatCard({ label, value, color, sub, icon, subColor }) {
   return (
     <div className="int-card" style={{ background:'#1e293b', borderRadius:10, padding:'14px 16px', flex:1, minWidth:130, borderTop:`3px solid ${color||'#1e293b'}` }}>
       <div style={{ display:'flex', alignItems:'center', gap:6, marginBottom:4 }}>
@@ -902,7 +902,7 @@ function StatCard({ label, value, color, sub, icon }) {
         <span style={S.lbl}>{label}</span>
       </div>
       <div style={{ fontSize:20, fontWeight:700, color:color||'#e2e8f0' }}>{value}</div>
-      {sub && <div style={{ fontSize:11, color:'#475569', marginTop:2 }}>{sub}</div>}
+      {sub && <div style={{ fontSize:11, color:subColor||'#475569', marginTop:2 }}>{sub}</div>}
     </div>
   );
 }
@@ -972,7 +972,7 @@ function BudgetApp({ user }) {
   const [bills,  setBills,  billsReady]  = useDB('bgt_bills',          DEF_BILLS,          uid);
   const [income, setIncome, incomeReady] = useDB('bgt_income_sources', DEF_INCOME_SOURCES, uid);
   const [funds,  setFunds,  fundsReady]  = useDB('bgt_funds',          DEF_FUNDS,          uid);
-  const [debts,  setDebts]  = useDB('bgt_debts',          DEF_DEBTS,          uid);
+  const [debts,  setDebts,  debtsReady]  = useDB('bgt_debts',          DEF_DEBTS,          uid);
   const [sched,  setSched,  schedReady]  = useDB('bgt_payschedule',    DEF_PAYSCHEDULE,    uid);
   const [cats,   setCats,   catsReady]   = useDB('bgt_categories',     DEF_CATEGORIES,     uid);
   const [accounts, setAccounts, accountsReady] = useDB('bgt_accounts',    DEF_ACCOUNTS,       uid);
@@ -992,6 +992,19 @@ function BudgetApp({ user }) {
     if ((sf.syncTimes || []).filter(t => now - t < 86400000).length >= SF_AUTO_MAX_PER_DAY) return;
     bank.sync({ auto: true });
   }, [syncDataReady]);
+
+  // Keep this month's snapshot equal to the latest balance for every account and debt, so the net worth
+  // trend builds itself; whatever the balance is when the month ends becomes that month's point.
+  useEffect(() => {
+    if (!accountsReady) return;
+    const ym = curYM();
+    if (autoSnapshotAccounts(accounts, ym) !== accounts) setAccounts(prev => autoSnapshotAccounts(prev, ym));
+  }, [accounts, accountsReady]);
+  useEffect(() => {
+    if (!debtsReady) return;
+    const ym = curYM();
+    if (autoSnapshotDebts(debts, ym) !== debts) setDebts(prev => autoSnapshotDebts(prev, ym));
+  }, [debts, debtsReady]);
   const [overviewLayout, setOverviewLayout] = useDB('bgt_overview_layout', {
     order: ['payschedule','income','bills','categories'],
     collapsed: {}
@@ -3456,10 +3469,12 @@ function LineChart({ categories, series, data, height=200, valuePrefix='$' }) {
   const W = leftPad+rightPad+plotW;
   const H = height;
   const plotH = H-topPad-botPad;
-  const maxVal = Math.max(1, ...data.flatMap(d => series.map(s => d[s.key]||0))) * 1.15;
+  const allVals = data.flatMap(d => series.map(s => d[s.key]||0));
+  const maxVal = Math.max(1, ...allVals) * 1.15;
+  const minVal = Math.min(0, ...allVals) * 1.15; // below zero only when a value is negative (e.g. net worth)
   const xStep = n>1 ? plotW/(n-1) : plotW;
   const xScale = i => leftPad + i*xStep;
-  const yScale = v => topPad + plotH - (v/maxVal)*plotH;
+  const yScale = v => topPad + plotH - ((v-minVal)/(maxVal-minVal))*plotH;
   const yTicks = 4;
   const labelEvery = Math.max(1, Math.ceil(n/12));
   const tooltipX = hoverIdx !== null ? xScale(hoverIdx) : 0;
@@ -3478,14 +3493,15 @@ function LineChart({ categories, series, data, height=200, valuePrefix='$' }) {
       <div style={{ overflowX:'auto' }}>
         <svg width={W} height={H} style={{ display:'block' }} onMouseMove={handleMove} onMouseLeave={()=>setHoverIdx(null)}>
           {Array.from({length:yTicks+1}, (_,i) => {
-            const v=(maxVal/yTicks)*i; const y=yScale(v);
+            const v=minVal+((maxVal-minVal)/yTicks)*i; const y=yScale(v);
             return (
               <g key={i}>
                 <line x1={leftPad} x2={W-rightPad} y1={y} y2={y} stroke="#1e293b" strokeWidth={1} />
-                <text x={leftPad-8} y={y+3} textAnchor="end" fontSize={10} fill="#475569">{v>=1000?(v/1000).toFixed(1)+'k':Math.round(v)}</text>
+                <text x={leftPad-8} y={y+3} textAnchor="end" fontSize={10} fill="#475569">{Math.abs(v)>=1000?(v/1000).toFixed(1)+'k':Math.round(v)}</text>
               </g>
             );
           })}
+          {minVal < 0 && <line x1={leftPad} x2={W-rightPad} y1={yScale(0)} y2={yScale(0)} stroke="#475569" strokeWidth={1} />}
           {series.map(s => {
             const pts = data.map((d,i)=>`${xScale(i)},${yScale(d[s.key]||0)}`).join(' ');
             return <polyline key={s.key} points={pts} fill="none" stroke={s.color} strokeWidth={2.5} strokeLinejoin="round" strokeLinecap="round" />;
@@ -3511,6 +3527,104 @@ function LineChart({ categories, series, data, height=200, valuePrefix='$' }) {
       </div>
       {hoverIdx!==null && <ChartTooltip title={categories[hoverIdx]} series={series} values={data[hoverIdx]} valuePrefix={valuePrefix} x={tooltipX} y={tooltipY} />}
       <ChartLegend series={series} />
+    </div>
+  );
+}
+
+// Stacked area: each series sits on top of the ones before it. Negative values are drawn as 0 (tooltip shows the real value).
+function StackedAreaChart({ categories, series, data, height=200, valuePrefix='$' }) {
+  const [hoverIdx, setHoverIdx] = useState(null);
+  const n = categories.length;
+  if (n === 0 || !series.length) return null;
+  const leftPad=46, rightPad=20, topPad=14, botPad=26;
+  const plotW = Math.max(300, n*50);
+  const W = leftPad+rightPad+plotW, H = height, plotH = H-topPad-botPad;
+  const pos = v => Math.max(0, v||0);
+  const stacks = data.map(d => { let acc = 0; return series.map(s => { const lo = acc; acc += pos(d[s.key]); return [lo, acc]; }); });
+  const maxVal = Math.max(1, ...stacks.map(st => st.length ? st[st.length-1][1] : 0)) * 1.15;
+  const xStep = n>1 ? plotW/(n-1) : 0;
+  const xScale = i => leftPad + (n>1 ? i*xStep : plotW/2);
+  const yScale = v => topPad + plotH - (v/maxVal)*plotH;
+  const yTicks = 4;
+  const labelEvery = Math.max(1, Math.ceil(n/12));
+  const handleMove = e => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const localX = (e.clientX - rect.left) / (rect.width / W);
+    setHoverIdx(n>1 ? Math.max(0, Math.min(n-1, Math.round((localX-leftPad)/xStep))) : 0);
+  };
+  const total = i => series.reduce((s, x) => s + (data[i][x.key]||0), 0);
+  const tipSeries = [...series].reverse().concat([{ key:'__total', label:'Total', color:'#e2e8f0' }]);
+  return (
+    <div style={{ position:'relative' }}>
+      <div style={{ overflowX:'auto' }}>
+        <svg width={W} height={H} style={{ display:'block' }} onMouseMove={handleMove} onMouseLeave={()=>setHoverIdx(null)}>
+          {Array.from({length:yTicks+1}, (_,i) => {
+            const v=(maxVal/yTicks)*i; const y=yScale(v);
+            return (
+              <g key={i}>
+                <line x1={leftPad} x2={W-rightPad} y1={y} y2={y} stroke="#1e293b" strokeWidth={1} />
+                <text x={leftPad-8} y={y+3} textAnchor="end" fontSize={10} fill="#475569">{v>=1000?(v/1000).toFixed(1)+'k':Math.round(v)}</text>
+              </g>
+            );
+          })}
+          {series.map((s, si) => {
+            const top = data.map((_, i) => `${xScale(i)},${yScale(stacks[i][si][1])}`);
+            const bot = data.map((_, i) => `${xScale(i)},${yScale(stacks[i][si][0])}`).reverse();
+            const pts = n > 1 ? [...top, ...bot].join(' ')
+              : `${xScale(0)-12},${yScale(stacks[0][si][1])} ${xScale(0)+12},${yScale(stacks[0][si][1])} ${xScale(0)+12},${yScale(stacks[0][si][0])} ${xScale(0)-12},${yScale(stacks[0][si][0])}`;
+            return <polygon key={s.key} points={pts} fill={s.color} fillOpacity={0.55} stroke={s.color} strokeWidth={1.5} strokeLinejoin="round" />;
+          })}
+          {hoverIdx!==null && <line x1={xScale(hoverIdx)} x2={xScale(hoverIdx)} y1={topPad} y2={topPad+plotH} stroke="#334155" strokeWidth={1} strokeDasharray="4,3" />}
+          {categories.map((c,i) => (i%labelEvery===0) && (
+            <text key={i} x={xScale(i)} y={H-8} textAnchor="middle" fontSize={10} fill="#475569">{c}</text>
+          ))}
+        </svg>
+      </div>
+      {hoverIdx!==null && <ChartTooltip title={categories[hoverIdx]} series={tipSeries} values={{ ...data[hoverIdx], __total: total(hoverIdx) }} valuePrefix={valuePrefix} x={xScale(hoverIdx)} y={yScale(stacks[hoverIdx][series.length-1][1])} />}
+      <ChartLegend series={series} />
+    </div>
+  );
+}
+
+// Donut with a centre total and a legend showing each slice's amount and share. Slices at or below 0 are left out.
+function DonutChart({ slices, centerLabel, size=170, thickness=26 }) {
+  const [hover, setHover] = useState(null);
+  const items = slices.filter(s => s.value > 0);
+  const total = items.reduce((s, x) => s + x.value, 0);
+  const r = (size - thickness) / 2, c = 2 * Math.PI * r;
+  let offset = 0;
+  const shown = hover !== null ? items[hover] : null;
+  return (
+    <div style={{ display:'flex', alignItems:'center', gap:18, flexWrap:'wrap', justifyContent:'center' }}>
+      <svg width={size} height={size} style={{ flexShrink:0 }}>
+        <circle cx={size/2} cy={size/2} r={r} fill="none" stroke="#0f1117" strokeWidth={thickness} />
+        {total > 0 && items.map((s, i) => {
+          const len = (s.value / total) * c;
+          const el = (
+            <circle key={s.label} cx={size/2} cy={size/2} r={r} fill="none" stroke={s.color}
+              strokeWidth={hover === i ? thickness + 6 : thickness}
+              strokeDasharray={`${Math.max(0, len - (items.length > 1 ? 2 : 0))} ${c}`} strokeDashoffset={-offset}
+              transform={`rotate(-90 ${size/2} ${size/2})`} style={{ cursor:'pointer', transition:'stroke-width 0.15s' }}
+              onMouseEnter={()=>setHover(i)} onMouseLeave={()=>setHover(null)} />
+          );
+          offset += len;
+          return el;
+        })}
+        <text x={size/2} y={size/2 - 4} textAnchor="middle" fontSize={11} fill="#64748b">{shown ? shown.label : centerLabel}</text>
+        <text x={size/2} y={size/2 + 14} textAnchor="middle" fontSize={15} fontWeight="700" fill="#e2e8f0">{fmt(shown ? shown.value : total)}</text>
+      </svg>
+      <div style={{ flex:'1 1 150px', minWidth:150 }}>
+        {items.map((s, i) => (
+          <div key={s.label} onMouseEnter={()=>setHover(i)} onMouseLeave={()=>setHover(null)}
+            style={{ display:'flex', alignItems:'center', gap:8, fontSize:12, padding:'4px 0', opacity: hover === null || hover === i ? 1 : 0.5 }}>
+            <span style={{ width:10, height:10, borderRadius:3, background:s.color, flexShrink:0 }} />
+            <span style={{ flex:1, color:'#94a3b8' }}>{s.label}</span>
+            <span style={{ fontWeight:600, color:'#e2e8f0' }}>{fmt(s.value)}</span>
+            <span style={{ width:42, textAlign:'right', color:'#64748b' }}>{total > 0 ? Math.round(s.value / total * 100) + '%' : ''}</span>
+          </div>
+        ))}
+        {!items.length && <div style={{ fontSize:12, color:'#475569' }}>No positive balances to show.</div>}
+      </div>
     </div>
   );
 }
@@ -3908,6 +4022,7 @@ function sfLinkedHistory(data, links, startSec, todayYm) {
 // Past-month history is skipped for Investment accounts (it can't be rebuilt from transactions).
 function sfApplyBalances(accounts, sums, hist, todayYm) {
   return accounts.map(a => {
+    if (a.archived) return a;
     const has = sums[a.id] !== undefined;
     const h = a.type === 'Investment' ? null : (hist || {})[a.id];
     if (!has && !h) return a;
@@ -3920,33 +4035,141 @@ function sfApplyBalances(accounts, sums, hist, todayYm) {
   });
 }
 
-// Asset trend rows ending at endYm. The current month uses the live balance. A month with no snapshot carries
-// forward that account's last earlier snapshot. Leading months with no data at all are dropped instead of plotted as $0.
+// ── Net worth history ──
 const CASH_TYPES = ['Checking', 'Savings', 'Cash'];
-function buildAssetTrend(accounts, endYm, count = 12, nowYm = curYM()) {
-  const yms = [];
-  let c = endYm;
-  for (let i = 0; i < count; i++) { yms.unshift(c); c = adjMonth(c, -1); }
-  const rows = yms.map(ym => {
-    let total = 0, cash = 0, inv = 0, any = false;
-    (accounts || []).forEach(a => {
-      const s = a.snapshots || {};
-      let v = ym === nowYm ? a.balance : s[ym];
-      if (v === undefined || v === null) {
-        const prev = Object.keys(s).filter(k => k < ym && s[k] !== null && s[k] !== undefined).sort().pop();
-        if (prev && ym < nowYm) v = s[prev];
-      }
-      if (v === undefined || v === null || !isFinite(v)) return;
-      any = true;
-      total += v;
-      if (a.type === 'Investment') inv += v;
-      else if (CASH_TYPES.includes(a.type)) cash += v;
-    });
-    const r2 = x => Math.round(x * 100) / 100;
-    return { ym, label: monthLabel(ym).slice(0, 3) + (ym.endsWith('-01') ? ' ' + ym.slice(2, 4) : ''), assets: r2(total), cash: r2(cash), inv: r2(inv), any };
+const TYPE_COLORS = { Checking:'#38bdf8', Savings:'#34d399', Investment:'#a78bfa', Cash:'#fbbf24', Other:'#94a3b8' };
+const r2 = x => Math.round(x * 100) / 100;
+const trendLabel = ym => monthLabel(ym).slice(0, 3) + (ym.endsWith('-01') ? ' ' + ym.slice(2, 4) : '');
+
+// An account's balance at the end of ym, or null if unknown. The current month is the live balance. A month with no
+// snapshot carries forward the last earlier one. An archived account counts only for months before it was archived.
+function accountValueAt(a, ym, nowYm) {
+  if (a.archived && ym >= (a.archivedYm || nowYm)) return null;
+  if (ym === nowYm) return isFinite(a.balance) ? a.balance : null;
+  if (ym > nowYm) return null;
+  const s = a.snapshots || {};
+  let v = s[ym];
+  if (v === undefined || v === null) {
+    const prev = Object.keys(s).filter(k => k < ym && s[k] !== null && s[k] !== undefined).sort().pop();
+    v = prev ? s[prev] : null;
+  }
+  return v === null || !isFinite(v) ? null : v;
+}
+
+const debtPayYm = (key, p) => (p && p.ym) || String(key).slice(0, 7);
+
+// A debt's balance at the end of ym, or null if unknown. Uses a recorded snapshot when there is one; otherwise works
+// backwards from the next later snapshot (or today's balance) by adding back the payments logged in between.
+// Interest isn't modeled, so rebuilt months run slightly low. Nothing is guessed before the first payment or snapshot.
+function debtValueAt(d, ym, nowYm) {
+  if (ym >= nowYm) return ym === nowYm ? d.balance : null;
+  const s = d.snapshots || {};
+  if (s[ym] !== undefined && s[ym] !== null) return s[ym];
+  const pays = Object.entries(d.payments || {}).map(([k, p]) => ({ ym: debtPayYm(k, p), amt: +(p && p.actual) || 0 }));
+  const firstPay = pays.map(p => p.ym).sort()[0];
+  const firstSnap = Object.keys(s).sort()[0];
+  const lowest = [firstPay && adjMonth(firstPay, -1), firstSnap].filter(Boolean).sort()[0];
+  if (!lowest || ym < lowest) return null;
+  const later = Object.keys(s).filter(k => k > ym && k < nowYm).sort()[0];
+  const base = later ? s[later] : d.balance;
+  const upto = later || nowYm;
+  return r2(base + pays.filter(p => p.ym > ym && p.ym <= upto).reduce((t, p) => t + p.amt, 0));
+}
+
+function netWorthAt(accounts, debts, ym, nowYm) {
+  const row = { ym, label: trendLabel(ym), assets: 0, debts: 0, net: 0, any: false };
+  ACCOUNT_TYPES.forEach(t => { row['t_' + t] = 0; });
+  (accounts || []).forEach(a => {
+    const v = accountValueAt(a, ym, nowYm);
+    if (v === null) return;
+    row.any = true;
+    row.assets += v;
+    const t = ACCOUNT_TYPES.includes(a.type) ? a.type : 'Other';
+    row['t_' + t] += v;
   });
+  (debts || []).forEach(d => {
+    const v = debtValueAt(d, ym, nowYm);
+    if (v === null) return;
+    row.any = true;
+    row.debts += v;
+  });
+  Object.keys(row).forEach(k => { if (typeof row[k] === 'number') row[k] = r2(row[k]); });
+  row.net = r2(row.assets - row.debts);
+  return row;
+}
+
+// Earliest month any account or debt has data for (used by the "All" range).
+function earliestDataYm(accounts, debts, nowYm) {
+  const c = [nowYm];
+  (accounts || []).forEach(a => Object.keys(a.snapshots || {}).forEach(k => c.push(k)));
+  (debts || []).forEach(d => {
+    Object.keys(d.snapshots || {}).forEach(k => c.push(k));
+    Object.entries(d.payments || {}).forEach(([k, p]) => c.push(adjMonth(debtPayYm(k, p), -1)));
+  });
+  return c.filter(k => /^\d{4}-\d{2}$/.test(k)).sort()[0];
+}
+
+const NW_RANGES = ['3M', '6M', 'YTD', '1Y', 'All'];
+function rangeStartYm(range, nowYm, accounts, debts) {
+  if (range === '3M') return adjMonth(nowYm, -2);
+  if (range === '6M') return adjMonth(nowYm, -5);
+  if (range === 'YTD') return nowYm.slice(0, 4) + '-01';
+  if (range === 'All') { const e = earliestDataYm(accounts, debts, nowYm); const cap = adjMonth(nowYm, -119); return e < cap ? cap : e; }
+  return adjMonth(nowYm, -11);
+}
+
+// Rows from startYm to nowYm; leading months with no data at all are dropped instead of plotted as $0.
+function buildNetWorthTrend(accounts, debts, startYm, nowYm) {
+  const rows = [];
+  for (let ym = startYm; ym <= nowYm; ym = adjMonth(ym, 1)) rows.push(netWorthAt(accounts, debts, ym, nowYm));
   const first = rows.findIndex(r => r.any);
   return first < 0 ? [] : rows.slice(first);
+}
+
+// Change since last month-end, like for like: only accounts and debts with a value in both months count,
+// so a newly added or newly linked account doesn't show up as a gain.
+function netWorthChange(accounts, debts, nowYm) {
+  const prevYm = adjMonth(nowYm, -1);
+  const out = { prevYm, dAssets: 0, dDebts: 0, dNet: 0, baseAssets: 0, baseDebts: 0, baseNet: 0, any: false };
+  (accounts || []).forEach(a => {
+    if (a.archived) return;
+    const p = accountValueAt(a, prevYm, nowYm), n = accountValueAt(a, nowYm, nowYm);
+    if (p === null || n === null) return;
+    out.any = true; out.dAssets += n - p; out.baseAssets += p;
+  });
+  (debts || []).forEach(d => {
+    const p = debtValueAt(d, prevYm, nowYm);
+    if (p === null) return;
+    out.any = true; out.dDebts += d.balance - p; out.baseDebts += p;
+  });
+  out.dNet = out.dAssets - out.dDebts;
+  out.baseNet = out.baseAssets - out.baseDebts;
+  ['dAssets', 'dDebts', 'dNet', 'baseAssets', 'baseDebts', 'baseNet'].forEach(k => { out[k] = r2(out[k]); });
+  return out;
+}
+
+// Record this month's balance as an automatic snapshot (keeps the trend building without any typing).
+// Manual snapshots are left alone. Returns the same array when nothing changed, so it is safe inside an effect.
+function autoSnapshotAccounts(accounts, ym) {
+  let changed = false;
+  const next = accounts.map(a => {
+    if (a.archived || !isFinite(a.balance)) return a;
+    const s = a.snapshots || {}, auto = a.snapAuto || {};
+    if (s[ym] !== undefined && !auto[ym]) return a;
+    if (s[ym] === a.balance && auto[ym]) return a;
+    changed = true;
+    return { ...a, snapshots: { ...s, [ym]: a.balance }, snapAuto: { ...auto, [ym]: true } };
+  });
+  return changed ? next : accounts;
+}
+function autoSnapshotDebts(debts, ym) {
+  let changed = false;
+  const next = debts.map(d => {
+    if ((d.snapshots || {})[ym] === d.balance) return d;
+    changed = true;
+    return { ...d, snapshots: { ...(d.snapshots || {}), [ym]: d.balance } };
+  });
+  return changed ? next : debts;
 }
 
 // Pure import step. Each row goes where its destination says:
@@ -4309,7 +4532,7 @@ function BankSyncPanel({ sf, setSf, review, setReview, months, sched, bills, fun
                   <select value={(sf.links || {})[a.id] || ''} onChange={e=>setLink(a.id, e.target.value)} title="Keep an Accounts-tab balance in sync with this bank account"
                     style={{ ...S.input, width:170, fontSize:11, padding:'3px 6px' }}>
                     <option value="">Balance: not linked</option>
-                    {(accounts || []).map(x=><option key={x.id} value={x.id}>{'Balance → ' + x.name}</option>)}
+                    {(accounts || []).filter(x => !x.archived || x.id === (sf.links || {})[a.id]).map(x=><option key={x.id} value={x.id}>{'Balance → ' + x.name + (x.archived ? ' (archived)' : '')}</option>)}
                     <option value="__new__">+ Add to Accounts tab</option>
                   </select>
                 </div>
@@ -4467,10 +4690,13 @@ function Accounts({ accounts, setAccounts, debts, bills, linkedIds = [] }) {
   const [editId, setEditId] = useState(null);
   const [editAcc, setEditAcc] = useState({});
   const [snapshotYm, setSnapshotYm] = useState(curYM());
+  const [range, setRange] = useState('1Y');
+  const [showArchived, setShowArchived] = useState(false);
+  const { ask: confirmAsk, Dialog: ConfirmDialog } = useConfirm();
 
   // Emergency fund coverage: liquid (Checking + Savings) balance / average monthly bills.
   // Classic guidance is 3-6 months of expenses held in cash.
-  const liquidBalance = accounts.filter(a=>a.type==='Checking'||a.type==='Savings').reduce((s,a)=>s+a.balance,0);
+  const liquidBalance = accounts.filter(a=>!a.archived&&(a.type==='Checking'||a.type==='Savings')).reduce((s,a)=>s+a.balance,0);
   const avgMonthlyBills = (bills||[]).filter(b=>billActiveInMonth(b,curYM())).reduce((s,b)=>s+billMonthlyAmt(b),0);
   const monthsCovered = avgMonthlyBills > 0 ? liquidBalance / avgMonthlyBills : null;
   const efColor = monthsCovered === null ? '#94a3b8' : monthsCovered >= 6 ? '#34d399' : monthsCovered >= 3 ? '#fbbf24' : '#f87171';
@@ -4497,29 +4723,61 @@ function Accounts({ accounts, setAccounts, debts, bills, linkedIds = [] }) {
       return { ...a, snapshots, snapAuto };
     }));
   };
-  const deleteAccount = id => setAccounts(p=>p.filter(a=>a.id!==id));
+  // Archiving hides an account and stops it counting from this month on, but keeps its history in the trend.
+  const archiveAccount = id => { setAccounts(p=>p.map(a=>a.id!==id?a:{ ...a, archived:true, archivedYm:curYM() })); if (editId===id) setEditId(null); };
+  const restoreAccount = id => setAccounts(p=>p.map(a=>{ if (a.id!==id) return a; const { archived, archivedYm, ...rest } = a; return rest; }));
+  const deleteAccount = a => confirmAsk(
+    `Delete "${a.name}" permanently? Its balance history will be removed from the net worth trend. Keep it archived to preserve history.`,
+    () => setAccounts(p=>p.filter(x=>x.id!==a.id))
+  );
 
-  const totalAssets = accounts.reduce((s,a)=>s+a.balance, 0);
+  const nowYm = curYM();
+  const active   = accounts.filter(a => !a.archived);
+  const archived = accounts.filter(a => a.archived);
+  const totalAssets = active.reduce((s,a)=>s+a.balance, 0);
   const totalDebt   = debts.reduce((s,d)=>s+d.balance, 0);
   const netWorth    = totalAssets - totalDebt;
 
-  // Asset trend: last 12 months ending this month, built from snapshots (bank sync records them for linked accounts).
-  const trendData = buildAssetTrend(accounts, curYM(), 12);
-  const hasInv  = accounts.some(a => a.type === 'Investment');
-  const hasCash = accounts.some(a => CASH_TYPES.includes(a.type));
-  const trendSeries = [
-    { key:'assets', label:'Total Assets', color:'#34d399' },
-    ...(hasInv && hasCash ? [{ key:'cash', label:'Cash', color:'#38bdf8' }, { key:'inv', label:'Investments', color:'#a78bfa' }] : []),
+  // Change since last month-end (like for like) for the stat cards.
+  const chg = netWorthChange(accounts, debts, nowYm);
+  const prevMon = monthLabel(chg.prevYm).split(' ')[0].slice(0,3);
+  const chgSub = (d, base, goodWhenUp = true) => {
+    if (!chg.any) return { sub: 'no data for last month yet', color: '#475569' };
+    if (Math.abs(d) < 0.005) return { sub: `no change vs ${prevMon}`, color: '#64748b' };
+    const pct = Math.abs(base) >= 1 ? ` (${(Math.abs(d) / Math.abs(base) * 100).toFixed(1)}%)` : '';
+    const good = goodWhenUp ? d > 0 : d < 0;
+    return { sub: `${d > 0 ? '▲' : '▼'} ${fmt(Math.abs(d))}${pct} vs ${prevMon}`, color: good ? '#34d399' : '#f87171' };
+  };
+  const cA = chgSub(chg.dAssets, chg.baseAssets), cD = chgSub(chg.dDebts, chg.baseDebts, false), cN = chgSub(chg.dNet, chg.baseNet);
+
+  // Net worth trend for the chosen range (snapshots, carried forward; debts rebuilt from logged payments).
+  const startYm = rangeStartYm(range, nowYm, accounts, debts);
+  const trendData = buildNetWorthTrend(accounts, debts, startYm, nowYm);
+  const hasDebt = debts.length > 0 || trendData.some(r => r.debts > 0);
+  const nwSeries = [
+    { key:'net', label:'Net Worth', color:'#60a5fa' },
+    { key:'assets', label:'Assets', color:'#34d399' },
+    ...(hasDebt ? [{ key:'debts', label:'Debts', color:'#f87171' }] : []),
   ];
+  // Types shown in the stacked chart: any with a positive value in range, in a fixed order.
+  const typeSeries = ACCOUNT_TYPES.filter(t => trendData.some(r => r['t_' + t] > 0))
+    .map(t => ({ key:'t_' + t, label:t, color:TYPE_COLORS[t] }));
+  const allocSlices = ACCOUNT_TYPES.map(t => ({ label:t, color:TYPE_COLORS[t], value: r2(active.filter(a => (ACCOUNT_TYPES.includes(a.type) ? a.type : 'Other') === t).reduce((s,a)=>s+a.balance,0)) }));
+  const debtPct = totalAssets > 0 ? totalDebt / totalAssets * 100 : null;
   const linkedSet = new Set(linkedIds);
+  const rangeBtn = r => (
+    <button key={r} onClick={()=>setRange(r)} style={{ ...S.btn, padding:'4px 10px', fontSize:11, fontWeight:600,
+      background: range===r ? '#3b82f6' : 'transparent', color: range===r ? '#fff' : '#94a3b8', border: range===r ? '1px solid #3b82f6' : '1px solid #1e293b' }}>{r}</button>
+  );
 
   return (
     <div>
+      {ConfirmDialog}
       {/* Summary */}
       <div className="stat-row" style={{ display:'flex', gap:10, flexWrap:'wrap', marginBottom:18 }}>
-        <StatCard label="Total Assets"  value={fmt(totalAssets)}       color="#34d399" icon="fa-building-columns" />
-        <StatCard label="Total Debt"    value={fmt(totalDebt)}         color="#f87171" icon="fa-credit-card" />
-        <StatCard label="Net Worth"     value={fmtS(netWorth)}         color={netWorth>=0?'#60a5fa':'#f87171'} icon="fa-scale-balanced" />
+        <StatCard label="Total Assets"  value={fmt(totalAssets)}       color="#34d399" icon="fa-building-columns" sub={cA.sub} subColor={cA.color} />
+        <StatCard label="Total Debt"    value={fmt(totalDebt)}         color="#f87171" icon="fa-credit-card" sub={cD.sub} subColor={cD.color} />
+        <StatCard label="Net Worth"     value={fmtS(netWorth)}         color={netWorth>=0?'#60a5fa':'#f87171'} icon="fa-scale-balanced" sub={cN.sub} subColor={cN.color} />
         <StatCard label="Emergency Fund" value={monthsCovered===null?'—':monthsCovered.toFixed(1)+' mo'} color={efColor} sub={efLabel} icon="fa-shield-heart" />
       </div>
 
@@ -4547,7 +4805,7 @@ function Accounts({ accounts, setAccounts, debts, bills, linkedIds = [] }) {
         <table className="acct-table" style={{ width:'100%', borderCollapse:'collapse' }}>
           <thead><tr>{['Account','Type','Balance','Actions'].map(h=><th key={h} style={S.th}>{h}</th>)}</tr></thead>
           <tbody>
-            {accounts.map(a => {
+            {active.map(a => {
               const isEditing = editId===a.id;
               return (
                 <tr key={a.id} style={{ borderBottom:'1px solid #0f1117', background:isEditing?'#0f1117':'transparent' }}>
@@ -4567,14 +4825,19 @@ function Accounts({ accounts, setAccounts, debts, bills, linkedIds = [] }) {
                     </>
                   ) : (
                     <>
-                      <td style={{ ...S.td, fontWeight:600 }}>{a.name}</td>
+                      <td style={{ ...S.td, fontWeight:600 }}>
+                        {a.name}
+                        {linkedSet.has(a.id) && <i className="fa-solid fa-link" title="Balance linked to bank sync" style={{ marginLeft:6, fontSize:10, color:'#38bdf8' }} />}
+                      </td>
                       <td style={{ ...S.td, color:'#94a3b8', fontSize:12 }}>
-                        <span style={{ padding:'2px 8px', borderRadius:10, background:'#0f1117', border:'1px solid #1e293b' }}>{a.type}</span>
+                        <span style={{ padding:'2px 8px', borderRadius:10, background:'#0f1117', border:`1px solid ${TYPE_COLORS[a.type]||'#1e293b'}55` }}>{a.type}</span>
                       </td>
                       <td style={{ ...S.td, color:'#34d399', fontWeight:700, fontSize:15 }}>{fmt(a.balance)}</td>
                       <td style={{ ...S.td, whiteSpace:'nowrap' }}>
                         <button onClick={()=>{ setEditId(a.id); setEditAcc({ name:a.name, type:a.type, balance:String(a.balance) }); }} style={{ ...S.btn, padding:'3px 9px', fontSize:12, color:'#60a5fa', marginRight:4 }}>Edit</button>
-                        <DelBtn onDelete={()=>deleteAccount(a.id)} title="Delete account" />
+                        <button onClick={()=>archiveAccount(a.id)} title="Archive (hide it but keep its history)" style={{ ...S.btn, padding:'3px 9px', fontSize:12, color:'#94a3b8' }}>
+                          <i className="fa-solid fa-box-archive" style={{ marginRight:5, fontSize:11 }} />Archive
+                        </button>
                       </td>
                     </>
                   )}
@@ -4583,11 +4846,77 @@ function Accounts({ accounts, setAccounts, debts, bills, linkedIds = [] }) {
             })}
           </tbody>
         </table>
-        {accounts.length === 0 && <EmptyState icon="fa-building-columns" message="No accounts added yet." action={<PrimaryBtn onClick={()=>setShowAdd(true)}>+ Add Account</PrimaryBtn>} />}
+        {active.length === 0 && <EmptyState icon="fa-building-columns" message={archived.length ? 'All accounts are archived.' : 'No accounts added yet.'} action={<PrimaryBtn onClick={()=>setShowAdd(true)}>+ Add Account</PrimaryBtn>} />}
+        {archived.length > 0 && (
+          <div style={{ marginTop:12, borderTop:'1px solid #0f1117', paddingTop:10 }}>
+            <button onClick={()=>setShowArchived(v=>!v)} style={{ ...S.btn, background:'transparent', padding:'4px 0', fontSize:12, color:'#64748b' }}>
+              <i className={`fa-solid fa-chevron-${showArchived?'down':'right'}`} style={{ fontSize:10, marginRight:6 }} />
+              Archived accounts ({archived.length})
+            </button>
+            {showArchived && archived.map(a => (
+              <div key={a.id} style={{ display:'flex', alignItems:'center', gap:10, padding:'6px 0', fontSize:13, color:'#64748b', flexWrap:'wrap' }}>
+                <span style={{ flex:'1 1 160px' }}>{a.name} <span style={{ fontSize:11 }}>· {a.type}</span></span>
+                <span style={{ fontSize:11 }}>archived {a.archivedYm ? monthLabel(a.archivedYm) : ''}</span>
+                <button onClick={()=>restoreAccount(a.id)} style={{ ...S.btn, padding:'3px 9px', fontSize:12, color:'#60a5fa' }}>Restore</button>
+                <DelBtn onDelete={()=>deleteAccount(a)} title="Delete permanently (removes its history)" />
+              </div>
+            ))}
+            {showArchived && <div style={{ fontSize:11, color:'#475569', marginTop:4 }}>Archived accounts stay in the trend for the months before they were archived, and don't count toward current totals.</div>}
+          </div>
+        )}
       </div>
 
+      {/* Net worth trend */}
+      {accounts.length + debts.length > 0 && (
+        <div style={S.card}>
+          <SectionHeader icon="fa-chart-line" title="Net Worth Trend" accent={ACCENT.accounts}>
+            <div style={{ display:'flex', gap:4, flexWrap:'wrap' }}>{NW_RANGES.map(rangeBtn)}</div>
+          </SectionHeader>
+          {trendData.length > 1
+            ? <LineChart categories={trendData.map(r=>r.label)} series={nwSeries} data={trendData} />
+            : <p style={{ fontSize:12, color:'#475569' }}>Only this month so far ({fmtS(netWorth)}). The trend fills in month by month from bank syncs, your snapshots and logged debt payments.</p>}
+          {trendData.length > 1 && trendData[0].ym > startYm && (
+            <div style={{ fontSize:11, color:'#475569', marginTop:6 }}>Starts {monthLabel(trendData[0].ym)}, the earliest month with a balance on record.</div>
+          )}
+          {hasDebt && trendData.length > 1 && (
+            <div style={{ fontSize:11, color:'#475569', marginTop:4 }}>Past debt balances without a recorded snapshot are rebuilt from logged payments and don't include interest.</div>
+          )}
+        </div>
+      )}
+
+      {/* Assets by type + allocation */}
+      {active.length > 0 && (
+        <div style={{ display:'flex', gap:14, flexWrap:'wrap' }}>
+          <div style={{ ...S.card, flex:'2 1 380px', minWidth:0 }}>
+            <SectionHeader icon="fa-layer-group" title={`Assets by Type · ${range}`} accent={ACCENT.accounts} />
+            {trendData.length > 1 && typeSeries.length
+              ? <StackedAreaChart categories={trendData.map(r=>r.label)} series={typeSeries} data={trendData} />
+              : <p style={{ fontSize:12, color:'#475569' }}>Needs at least two months of balances.</p>}
+          </div>
+          <div style={{ ...S.card, flex:'1 1 280px', minWidth:0 }}>
+            <SectionHeader icon="fa-chart-pie" title="Allocation" accent={ACCENT.accounts} />
+            <DonutChart slices={allocSlices} centerLabel="Total assets" />
+            {totalDebt > 0 && (
+              <div style={{ marginTop:14 }}>
+                <div style={{ display:'flex', justifyContent:'space-between', fontSize:11, color:'#64748b', marginBottom:4 }}>
+                  <span>Debts vs assets</span>
+                  <span>{debtPct === null ? 'no assets' : debtPct.toFixed(0) + '% of assets'}</span>
+                </div>
+                <div style={{ height:8, background:'#0f1117', borderRadius:4, overflow:'hidden' }}>
+                  <div style={{ width:`${Math.min(100, debtPct ?? 100)}%`, height:'100%', background:'#f87171', borderRadius:4 }} />
+                </div>
+                <div style={{ display:'flex', justifyContent:'space-between', fontSize:11, marginTop:4 }}>
+                  <span style={{ color:'#f87171' }}>{fmt(totalDebt)} debt</span>
+                  <span style={{ color:'#34d399' }}>{fmt(totalAssets)} assets</span>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Monthly snapshot recorder */}
-      {accounts.length > 0 && (
+      {active.length > 0 && (
         <div style={S.card}>
           <SectionHeader icon="fa-camera" title="Monthly Snapshots" accent={ACCENT.accounts}>
             <div style={{ display:'flex', alignItems:'center', gap:6 }}>
@@ -4597,11 +4926,11 @@ function Accounts({ accounts, setAccounts, debts, bills, linkedIds = [] }) {
             </div>
           </SectionHeader>
           <p style={{ fontSize:12, color:'#475569', marginBottom:12, lineHeight:1.6 }}>
-            End-of-month balances for the asset trend. Accounts linked to bank sync fill in automatically: each sync records this month's balance,
-            and checking and savings accounts also get past month-ends rebuilt from their transactions. Investment accounts can't be rebuilt that way,
-            so their history starts from the first sync. Typing a value overrides sync for that month; clear the box to hand it back.
+            End-of-month balances for the trend. These fill in on their own: each account's current balance is saved as this month's
+            snapshot, so whatever it is when the month ends becomes that month's point. Bank sync also rebuilds past month-ends for linked
+            checking and savings accounts. Type a value to correct a month (sync won't overwrite it); clear the box to hand it back.
           </p>
-          {accounts.map(a => {
+          {active.map(a => {
             const snap = (a.snapshots||{})[snapshotYm];
             const isAuto = snap !== undefined && !!(a.snapAuto||{})[snapshotYm];
             return (
@@ -4610,7 +4939,7 @@ function Accounts({ accounts, setAccounts, debts, bills, linkedIds = [] }) {
                   {a.name}
                   {linkedSet.has(a.id) && <i className="fa-solid fa-link" title="Linked to bank sync" style={{ marginLeft:6, fontSize:10, color:'#38bdf8' }} />}
                 </span>
-                <span style={{ fontSize:10, minWidth:44, textAlign:'center', color: isAuto ? '#38bdf8' : '#475569' }}>{snap === undefined ? '' : isAuto ? 'synced' : 'manual'}</span>
+                <span style={{ fontSize:10, minWidth:44, textAlign:'center', color: isAuto ? '#38bdf8' : '#475569' }}>{snap === undefined ? '' : isAuto ? 'auto' : 'manual'}</span>
                 <span style={{ fontSize:11, color:'#475569', minWidth:70 }}>{a.type}</span>
                 <input type="number" step="0.01" placeholder={fmt(a.balance)}
                   value={snap !== undefined ? snap : ''}
@@ -4620,21 +4949,8 @@ function Accounts({ accounts, setAccounts, debts, bills, linkedIds = [] }) {
             );
           })}
           <div style={{ marginTop:10, textAlign:'right', fontSize:12, color:'#475569' }}>
-            Snapshot total: <span style={{ color:'#34d399', fontWeight:600 }}>{fmt(accounts.reduce((s,a)=>s+((a.snapshots||{})[snapshotYm]??0),0))}</span>
+            Snapshot total: <span style={{ color:'#34d399', fontWeight:600 }}>{fmt(active.reduce((s,a)=>s+((a.snapshots||{})[snapshotYm]??0),0))}</span>
           </div>
-        </div>
-      )}
-
-      {/* Net worth trend chart */}
-      {accounts.length > 0 && (
-        <div style={S.card}>
-          <SectionHeader icon="fa-chart-line" title="Asset Trend (12 months)" accent={ACCENT.accounts} />
-          {trendData.length > 1
-            ? <LineChart categories={trendData.map(r=>r.label)} series={trendSeries} data={trendData} />
-            : <p style={{ fontSize:12, color:'#475569' }}>Only this month so far ({fmt(totalAssets)}). The trend fills in as bank syncs or your snapshots add more months.</p>}
-          {trendData.length > 1 && trendData.length < 12 && (
-            <div style={{ fontSize:11, color:'#475569', marginTop:6 }}>Starts {monthLabel(trendData[0].ym)}, the earliest month with a balance on record.</div>
-          )}
         </div>
       )}
     </div>
